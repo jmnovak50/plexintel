@@ -937,6 +937,7 @@ CREATE TABLE IF NOT EXISTS public.user_embeddings (
 CREATE TABLE IF NOT EXISTS public.users (
     user_id integer NOT NULL,
     username text NOT NULL,
+    display_timezone text,
     plex_email text,
     plex_token text,
     created_at timestamp with time zone DEFAULT now(),

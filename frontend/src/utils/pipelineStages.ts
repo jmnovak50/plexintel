@@ -1,3 +1,5 @@
+import { parseTimestamp } from '../lib/dateTime';
+
 export const stageLabels: Record<string, string> = {
   source_sync: "Library synchronization and media embeddings",
   media_text: "Media-text embedding refresh",
@@ -49,10 +51,10 @@ export function stageDuration(seconds: number | null | undefined, status: string
   if (status === "not_recorded") return "Not recorded";
   if (!timingKnown) return "Not separately timed";
   let elapsed = seconds;
-  if (elapsed != null && timingActive && observedAt) elapsed += Math.max(0, (Date.now() - new Date(observedAt).getTime()) / 1000);
+  if (elapsed != null && timingActive && observedAt) elapsed += Math.max(0, (Date.now() - (parseTimestamp(observedAt)?.getTime() ?? NaN)) / 1000);
   if (elapsed == null && started) {
-    const end = completed ? new Date(completed).getTime() : status === "started" ? Date.now() : NaN;
-    elapsed = (end - new Date(started).getTime()) / 1000;
+    const end = completed ? (parseTimestamp(completed)?.getTime() ?? NaN) : status === "started" ? Date.now() : NaN;
+    elapsed = (end - (parseTimestamp(started)?.getTime() ?? NaN)) / 1000;
   }
   if (elapsed == null || !Number.isFinite(elapsed)) return "Not separately timed";
   const rounded = Math.max(0, Math.round(elapsed));

@@ -24,6 +24,8 @@ import AdminNav from './AdminNav';
 import { RecommendationExplanation, hasRecommendationExplanation } from './RecommendationExplanation';
 import { Link } from 'react-router-dom';
 import { useTheme } from '../context/ThemeContext';
+import { useDateTime } from '../context/TimeZoneContext';
+import TimeZonePreference from './TimeZonePreference';
 
 type FeedbackAction = 'interested' | 'never_watch' | 'watched_like' | 'watched_dislike';
 type ViewMode = 'all' | 'movies' | 'shows' | 'seasons' | 'episodes';
@@ -1034,6 +1036,7 @@ function RecommendationsEmptyState({ message }: { message: string }) {
 }
 
 export default function Recommendations() {
+  const formatDateTime = useDateTime();
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [recs, setRecs] = useState<Recommendation[]>([]);
@@ -1491,7 +1494,7 @@ export default function Recommendations() {
             <div className="mt-3 flex flex-wrap items-center gap-2">
               {lastUpdated && (
                 <span className="recs-pill-slate">
-                  Last updated {new Date(lastUpdated).toLocaleString()}
+                  Last updated {formatDateTime(lastUpdated)}
                 </span>
               )}
               {isRefreshing && (
@@ -1529,6 +1532,8 @@ export default function Recommendations() {
             <p>Recommendations are currently being refreshed. You are seeing the last best version.</p>
           </div>
         )}
+
+        <TimeZonePreference />
 
         {emailPreferences && (
           <div className="recs-surface mb-4 overflow-hidden">

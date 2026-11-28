@@ -1,3 +1,4 @@
+import { useDateTime } from '../context/TimeZoneContext';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import AppShell from '../components/AppShell';
@@ -41,13 +42,6 @@ interface Payload {
   selected?: { group_name: string; display_label: string; dimensions: number[] }[];
 }
 
-const date = (value: unknown) => {
-  if (!value) return 'Not recorded';
-  const text = String(value);
-  return /(?:Z|[+-]\d{2}:\d{2})$/.test(text)
-    ? new Date(text).toLocaleString()
-    : `${text.replace('T', ' ')} (DB local)`;
-};
 const magnitude = (value: number | null) => value == null ? 'No observation' : value.toFixed(5);
 const panel = 'recs-surface p-4 sm:p-5';
 const td = 'px-3 py-3 align-top';
@@ -87,6 +81,8 @@ function Governance({ row }: { row: Dimension }) {
 }
 
 function Evidence({ assessment }: { assessment: RecordData }) {
+  const dateTime = useDateTime();
+  const date = (value: unknown) => dateTime(value, { empty: 'Not recorded', naiveAsUtc: false });
   const prompt = assessment.prompt as RecordData;
   const result = assessment.result as RecordData;
   return <details className="recs-surface-muted p-3">
@@ -108,6 +104,8 @@ function Evidence({ assessment }: { assessment: RecordData }) {
 }
 
 export default function AdminDimensions() {
+  const dateTime = useDateTime();
+  const date = (value: unknown) => dateTime(value, { empty: 'Not recorded', naiveAsUtc: false });
   const [params, setParams] = useSearchParams();
   const [data, setData] = useState<Payload | null>(null);
   const [error, setError] = useState('');

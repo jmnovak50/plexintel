@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import test from 'node:test';
-import ts from 'typescript';
-const source = readFileSync(new URL('../src/utils/pipelineStages.ts', import.meta.url), 'utf8');
-const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
-const { stageLabels, stageMetrics, stageDuration, stageProgress, readablePipelineLog, operatorStages } = await import('data:text/javascript;base64,' + Buffer.from(compiled).toString('base64'));
+import { build } from 'esbuild';
+const compiled = await build({ entryPoints: ['src/utils/pipelineStages.ts'], absWorkingDir: new URL('..', import.meta.url).pathname,
+  bundle: true, write: false, platform: 'node', format: 'cjs' });
+const module = { exports: {} };
+new Function('require', 'module', 'exports', compiled.outputFiles[0].text)(createRequire(import.meta.url), module, module.exports);
+const { stageLabels, stageMetrics, stageDuration, stageProgress, readablePipelineLog, operatorStages } = module.exports;
 
 test('production, optional, legacy and worker stages have human-readable labels', () => {
   assert.match(stageLabels.semantic_labels, /semantic/i);
@@ -54,6 +56,17 @@ test('active durations tick only during that stage span', () => {
     assert.equal(stageDuration(10, 'started', null, null, new Date(95000).toISOString(), true), '15s');
     assert.equal(stageDuration(10, 'started', null, null, new Date(95000).toISOString(), false), '10s');
   } finally { Date.now = now; }
+});
+
+test('stage durations treat legacy UTC timestamps consistently with explicit offsets', () => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = 'Asia/Tokyo';
+    assert.equal(stageDuration(null, 'success', '2026-11-28T13:05:00', '2026-11-28T13:06:00Z'), '1m 0s');
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
 });
 
 

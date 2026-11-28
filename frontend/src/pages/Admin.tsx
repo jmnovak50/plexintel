@@ -1,3 +1,4 @@
+import { useDateTime } from '../context/TimeZoneContext';
 import { Ban, BookmarkPlus, ThumbsDown, ThumbsUp } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -59,10 +60,6 @@ interface AdminFeedbackItem {
   plex_watchlist_synced_at: string | null;
 }
 
-function formatDate(value: string | null) {
-  if (!value) return "—";
-  return new Date(value).toLocaleString();
-}
 
 function formatUserDisplayName(user: Pick<AdminUser, "username" | "friendly_name" | "display_name">) {
   if (user.display_name?.trim()) return user.display_name;
@@ -105,6 +102,7 @@ function watchlistStatusLabel(status: string | null) {
 const ADMIN_RECOMMENDATION_PAGE_LIMIT = 100;
 
 export default function Admin() {
+  const formatDate = useDateTime();
   const navigate = useNavigate();
   const [me, setMe] = useState<AdminMe | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);

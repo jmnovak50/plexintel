@@ -1,3 +1,4 @@
+import { useDateTime } from '../context/TimeZoneContext';
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AppShell from "../components/AppShell";
@@ -73,10 +74,6 @@ interface DigestDelivery {
   sent_at: string | null;
 }
 
-function formatDate(value: string | null) {
-  if (!value) return "Never";
-  return new Date(value).toLocaleString();
-}
 
 function choiceLabel(choice: string) {
   if (choice === "self") return "Send Test to Me";
@@ -98,6 +95,8 @@ function runStatusClass(status: string) {
 }
 
 export default function AdminDigest() {
+  const dateTime = useDateTime();
+  const formatDate = (value: string | null) => dateTime(value, { empty: 'Never' });
   const navigate = useNavigate();
   const editorRef = useRef<HTMLDivElement | null>(null);
   const previewFrameRef = useRef<HTMLIFrameElement | null>(null);

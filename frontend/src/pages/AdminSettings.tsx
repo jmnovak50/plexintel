@@ -1,3 +1,4 @@
+import { useDateTime } from '../context/TimeZoneContext';
 import { useEffect, useState } from "react";
 import { CircleHelp } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
@@ -38,10 +39,6 @@ interface SettingSection {
 
 type DraftMap = Record<string, string>;
 
-function formatDate(value: string | null) {
-  if (!value) return "Never";
-  return new Date(value).toLocaleString();
-}
 
 function buildFieldDraft(field: SettingField) {
   if (field.secret) return "";
@@ -129,6 +126,8 @@ function SettingHelp({ field }: { field: SettingField }) {
 }
 
 export default function AdminSettings() {
+  const dateTime = useDateTime();
+  const formatDate = (value: string | null) => dateTime(value, { empty: 'Never' });
   const navigate = useNavigate();
   const [me, setMe] = useState<AdminMe | null>(null);
   const [sections, setSections] = useState<SettingSection[]>([]);

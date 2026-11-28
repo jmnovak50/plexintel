@@ -28,6 +28,7 @@ from api.routes import plex_oauth_routes
 from api.routes import poster_routes
 from api.routes import rag_routes
 from api.routes import digest_routes
+from api.routes import user_preferences_routes
 from api.routes import pipeline_admin_routes, dimension_admin_routes
 from api.routes import video_router
 from api.routes import mcp_oauth_metadata
@@ -155,6 +156,7 @@ app.include_router(rag_routes.router, prefix="/api")
 app.include_router(poster_routes.router, prefix="/api")
 app.include_router(library_catalog.router, prefix="/api/library", tags=["library"])
 app.include_router(digest_routes.router, prefix="/api", tags=["digests"])
+app.include_router(user_preferences_routes.router, prefix="/api", tags=["user-preferences"])
 app.include_router(pipeline_admin_routes.router, prefix="/api", tags=["pipeline"])
 app.include_router(dimension_admin_routes.router, prefix="/api", tags=["dimension-explorer"])
 app.include_router(agent_tools.router, prefix="/api/agent", tags=["agent-tools"])

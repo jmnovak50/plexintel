@@ -1,3 +1,5 @@
+import { useDateTime } from '../context/TimeZoneContext';
+import { parseTimestamp } from '../lib/dateTime';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CircleStop, Trash2 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
@@ -58,15 +60,11 @@ interface PipelineRun {
   semantic_labeling?: { status: string; reason: string };
 }
 
-function formatDate(value: string | null) {
-  if (!value) return "—";
-  return new Date(value).toLocaleString();
-}
 
 function durationMs(started: string | null, completed: string | null) {
   if (!started || !completed) return "—";
-  const a = new Date(started).getTime();
-  const b = new Date(completed).getTime();
+  const a = parseTimestamp(started)?.getTime() ?? NaN;
+  const b = parseTimestamp(completed)?.getTime() ?? NaN;
   if (Number.isNaN(a) || Number.isNaN(b)) return "—";
   const sec = Math.round((b - a) / 1000);
   if (sec < 60) return `${sec}s`;
@@ -237,6 +235,7 @@ async function responseMessage(response: Response, fallback: string) {
 }
 
 export default function AdminPipeline() {
+  const formatDate = useDateTime();
   const navigate = useNavigate();
   const [me, setMe] = useState<AdminMe | null>(null);
   const [runs, setRuns] = useState<PipelineRun[]>([]);
