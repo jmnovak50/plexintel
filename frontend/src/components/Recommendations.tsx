@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useState, useRef, type KeyboardEvent } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -132,6 +132,8 @@ const MEDIA_TYPE_ICONS: Record<string, { icon: LucideIcon; label: string; classN
   episodes: { icon: Play, label: 'Episode', className: 'text-emerald-600', badgeClassName: 'border-emerald-100 bg-emerald-50 text-emerald-700' },
 };
 const RECOMMENDATION_PAGE_LIMIT = 100;
+const FILTER_DEBOUNCE_MS = 300;
+const RECOMMENDATION_REQUEST_TIMEOUT_MS = 30_000;
 
 const VIEW_MODE_OPTIONS: Array<{ value: ViewMode; label: string }> = [
   { value: 'all', label: 'All' },
@@ -790,7 +792,7 @@ function SortableTableHeader({
   );
 }
 
-function DesktopRecommendationsTable({
+const DesktopRecommendationsTable = memo(function DesktopRecommendationsTable({
   recommendations,
   pendingKeys,
   sortOrder,
@@ -889,9 +891,9 @@ function DesktopRecommendationsTable({
       </div>
     </div>
   );
-}
+});
 
-function MobileRecommendationsList({
+const MobileRecommendationsList = memo(function MobileRecommendationsList({
   recommendations,
   pendingKeys,
   onRowClick,
@@ -986,7 +988,7 @@ function MobileRecommendationsList({
       })}
     </div>
   );
-}
+});
 
 function RecommendationsLoadingSkeleton() {
   return (
@@ -1038,7 +1040,6 @@ function RecommendationsEmptyState({ message }: { message: string }) {
 export default function Recommendations() {
   const formatDateTime = useDateTime();
   const [search, setSearch] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [recs, setRecs] = useState<Recommendation[]>([]);
   const connectionRowsRef = useRef(recs);
   const connectionRequestVersion = useRef(0);
@@ -1055,8 +1056,12 @@ export default function Recommendations() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
-  const [isLoadingRecommendations, setIsLoadingRecommendations] = useState(false);
+  const [isLoadingRecommendations, setIsLoadingRecommendations] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [recommendationsError, setRecommendationsError] = useState<{ message: string; offset: number } | null>(null);
+  const [reload, setReload] = useState(0);
+  const recommendationRequest = useRef<AbortController | null>(null);
+  const previousFilters = useRef({ search, minScore, maxScore });
   const [pendingKeys, setPendingKeys] = useState<number[]>([]);
   const [pageError, setPageError] = useState<string | null>(null);
   const [pageMessage, setPageMessage] = useState<string | null>(null);
@@ -1066,17 +1071,9 @@ export default function Recommendations() {
   const [emailPreferencesBusy, setEmailPreferencesBusy] = useState(false);
   const [emailPreferencesError, setEmailPreferencesError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const timeoutId = window.setTimeout(() => {
-      setDebouncedSearch(search);
-    }, 300);
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [search]);
-
-  const applyRecommendationsData = (data: RecommendationsResponse, append = false) => {
+  const applyRecommendationsData = useCallback((data: RecommendationsResponse, append: boolean) => {
     const normalized = normalizeRecommendationsResponse(data);
+    connectionRequestVersion.current += 1;
     setRecs((prev) => {
       if (!append) {
         return normalized.recommendations;
@@ -1092,51 +1089,73 @@ export default function Recommendations() {
     setIsRefreshing(normalized.isRefreshing);
     setHasMore(normalized.hasMore);
     setNextOffset(normalized.nextOffset);
-  };
+  }, []);
 
-  const refreshRecommendations = async (signal?: AbortSignal, append = false, offset = 0) => {
-    const data = await loadRecommendationsData({
-      viewMode,
-      selectedShow,
-      selectedSeason,
-      search: debouncedSearch,
-      minScore,
-      maxScore,
-      sortOrder,
-      offset,
-      signal,
-    });
-    applyRecommendationsData(data, append);
-  };
+  const loadRecommendationsPage = useCallback(async (offset = 0) => {
+    recommendationRequest.current?.abort();
+    const controller = new AbortController();
+    recommendationRequest.current = controller;
+    const append = offset > 0;
+    setIsLoadingRecommendations(!append);
+    setIsLoadingMore(append);
+    setRecommendationsError(null);
+
+    const timeoutId = window.setTimeout(() => {
+      controller.abort(new Error('Loading recommendations timed out.'));
+    }, RECOMMENDATION_REQUEST_TIMEOUT_MS);
+    try {
+      const data = await loadRecommendationsData({
+        viewMode,
+        selectedShow,
+        selectedSeason,
+        search,
+        minScore,
+        maxScore,
+        sortOrder,
+        offset,
+        signal: controller.signal,
+      });
+      if (recommendationRequest.current !== controller) return;
+      controller.signal.throwIfAborted();
+      applyRecommendationsData(data, append);
+    } catch (error) {
+      if (recommendationRequest.current !== controller) return;
+      const failure = controller.signal.aborted ? controller.signal.reason : error;
+      setRecommendationsError({
+        message: failure instanceof Error ? failure.message : 'Failed to load recommendations.',
+        offset,
+      });
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (recommendationRequest.current === controller) {
+        recommendationRequest.current = null;
+        setIsLoadingMore(false);
+        setIsLoadingRecommendations(false);
+      }
+    }
+  }, [applyRecommendationsData, viewMode, selectedShow, selectedSeason, search, minScore, maxScore, sortOrder]);
 
   useEffect(() => {
-    const controller = new AbortController();
-
-    setIsLoadingRecommendations(true);
-    refreshRecommendations(controller.signal)
-      .then(() => {
-        if (controller.signal.aborted) {
-          return;
-        }
-        setPageError(null);
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) {
-          return;
-        }
-        console.error(error);
-        setPageError(error instanceof Error ? error.message : 'Failed to load recommendations.');
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setIsLoadingRecommendations(false);
-        }
-      });
+    const previous = previousFilters.current;
+    const debounce = previous.search !== search || previous.minScore !== minScore || previous.maxScore !== maxScore;
+    previousFilters.current = { search, minScore, maxScore };
+    let timeoutId: number | undefined;
+    if (debounce) {
+      setIsLoadingRecommendations(true);
+      setIsLoadingMore(false);
+      setRecommendationsError(null);
+      timeoutId = window.setTimeout(() => void loadRecommendationsPage(), FILTER_DEBOUNCE_MS);
+    } else {
+      void loadRecommendationsPage();
+    }
 
     return () => {
-      controller.abort();
+      window.clearTimeout(timeoutId);
+      const controller = recommendationRequest.current;
+      recommendationRequest.current = null;
+      controller?.abort();
     };
-  }, [viewMode, selectedShow, selectedSeason, debouncedSearch, minScore, maxScore, sortOrder]);
+  }, [loadRecommendationsPage, search, minScore, maxScore, reload]);
 
   const refreshViewingConnections = async (signal: AbortSignal) => {
     const current = connectionRowsRef.current;
@@ -1256,7 +1275,7 @@ export default function Recommendations() {
     }
   };
 
-  const sendFeedback = async (rec: Recommendation, action: FeedbackAction) => {
+  const sendFeedback = useCallback(async (rec: Recommendation, action: FeedbackAction) => {
     if (!plexUser) {
       setPageError('Unable to submit feedback: user session is missing.');
       return;
@@ -1310,9 +1329,9 @@ export default function Recommendations() {
     } finally {
       setPendingKeys((prev) => prev.filter((key) => key !== rec.rating_key));
     }
-  };
+  }, [plexUser, pendingKeys]);
 
-  const undoFeedback = async (rec: Recommendation) => {
+  const undoFeedback = useCallback(async (rec: Recommendation) => {
     if (!plexUser) {
       setPageError('Unable to undo feedback: user session is missing.');
       return;
@@ -1370,9 +1389,9 @@ export default function Recommendations() {
     } finally {
       setPendingKeys((prev) => prev.filter((key) => key !== rec.rating_key));
     }
-  };
+  }, [plexUser, pendingKeys]);
 
-  const sendBulkFeedback = async (rec: Recommendation, action: 'interested' | 'never_watch') => {
+  const sendBulkFeedback = useCallback(async (rec: Recommendation, action: 'interested' | 'never_watch') => {
     if (!plexUser) {
       setPageError('Unable to submit feedback: user session is missing.');
       return;
@@ -1407,7 +1426,7 @@ export default function Recommendations() {
       const result = await res.json() as BulkFeedbackApiResponse;
       connectionRequestVersion.current += 1;
       setRecs((prev) => prev.map(invalidateViewingConnection));
-      await refreshRecommendations();
+      setReload((current) => current + 1);
       setPageMessage(buildBulkResultMessage(result));
     } catch (error) {
       console.error(error);
@@ -1415,26 +1434,16 @@ export default function Recommendations() {
     } finally {
       setPendingKeys((prev) => prev.filter((key) => key !== rec.rating_key));
     }
-  };
+  }, [plexUser, pendingKeys]);
 
-  const loadMoreRecommendations = async () => {
-    if (!hasMore || nextOffset == null || isLoadingMore) {
+  const loadMoreRecommendations = () => {
+    if (!hasMore || nextOffset == null || isLoadingMore || isLoadingRecommendations || recommendationsError?.offset === 0) {
       return;
     }
-
-    setIsLoadingMore(true);
-    setPageError(null);
-    try {
-      await refreshRecommendations(undefined, true, nextOffset);
-    } catch (error) {
-      console.error(error);
-      setPageError(error instanceof Error ? error.message : 'Failed to load more recommendations.');
-    } finally {
-      setIsLoadingMore(false);
-    }
+    void loadRecommendationsPage(nextOffset);
   };
 
-  const handleSort = (column: keyof Recommendation, shiftKey = false) => {
+  const handleSort = useCallback((column: keyof Recommendation, shiftKey = false) => {
     setSortOrder((prev) => {
       const existing = prev.find((sort) => sort?.column === column);
 
@@ -1449,7 +1458,7 @@ export default function Recommendations() {
       const newSort = { column, direction: 'asc' as const };
       return shiftKey ? [...prev, newSort] : [newSort];
     });
-  };
+  }, []);
 
   const handleViewSelect = (nextView: ViewMode) => {
     setViewMode(nextView);
@@ -1458,7 +1467,7 @@ export default function Recommendations() {
     setPageMessage(null);
   };
 
-  const handleRowClick = (rec: Recommendation) => {
+  const handleRowClick = useCallback((rec: Recommendation) => {
     if (!canDrillIntoRecommendation(rec, viewMode)) {
       return;
     }
@@ -1478,9 +1487,9 @@ export default function Recommendations() {
       setViewMode('episodes');
       setPageMessage(null);
     }
-  };
+  }, [viewMode, selectedShow]);
 
-  const isRowClickable = (rec: Recommendation) => canDrillIntoRecommendation(rec, viewMode);
+  const isRowClickable = useCallback((rec: Recommendation) => canDrillIntoRecommendation(rec, viewMode), [viewMode]);
   const emptyRecommendationsMessage = getEmptyRecommendationsMessage(viewMode, selectedShow, selectedSeason);
 
   return (
@@ -1672,6 +1681,29 @@ export default function Recommendations() {
           </div>
         </div>
 
+        <div role="status" className={isLoadingRecommendations && recs.length > 0 ? 'mb-4 flex items-center gap-2 text-sm text-slate-600' : 'sr-only'}>
+          {isLoadingRecommendations && (
+            <>
+              <Loader2 aria-hidden="true" className="animate-spin" size={16} strokeWidth={2} />
+              {recs.length > 0 ? 'Updating recommendations…' : 'Loading recommendations…'}
+            </>
+          )}
+        </div>
+
+        {recommendationsError && (
+          <div className="mb-4 flex items-center gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            <AlertCircle aria-hidden="true" className="shrink-0" size={16} strokeWidth={2} />
+            <p role="alert">{recommendationsError.message}</p>
+            <button
+              type="button"
+              onClick={() => void loadRecommendationsPage(recommendationsError.offset)}
+              className="recs-btn-secondary ml-auto px-3 py-1.5"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {pageError && (
           <div className="mb-4 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             <AlertCircle aria-hidden="true" className="mt-0.5 shrink-0" size={16} strokeWidth={2} />
@@ -1729,7 +1761,7 @@ export default function Recommendations() {
         {isLoadingRecommendations && recs.length === 0 ? (
           <RecommendationsLoadingSkeleton />
         ) : recs.length === 0 ? (
-          <RecommendationsEmptyState message={emptyRecommendationsMessage} />
+          !recommendationsError && <RecommendationsEmptyState message={emptyRecommendationsMessage} />
         ) : (
           <>
             <MobileRecommendationsList
@@ -1752,27 +1784,29 @@ export default function Recommendations() {
               onUndo={undoFeedback}
               isRowClickable={isRowClickable}
             />
-            <div className="mt-6 flex items-center justify-center">
-              {hasMore ? (
-                <button
-                  type="button"
-                  onClick={() => void loadMoreRecommendations()}
-                  disabled={isLoadingMore}
-                  className="recs-btn-secondary px-5 py-2.5 text-sm"
-                >
-                  {isLoadingMore ? (
-                    <>
-                      <Loader2 aria-hidden="true" className="animate-spin" size={16} strokeWidth={2} />
-                      Loading...
-                    </>
-                  ) : (
-                    'Load more'
-                  )}
-                </button>
-              ) : (
-                <span className="text-sm text-slate-500">Showing all loaded matches</span>
-              )}
-            </div>
+            {!isLoadingRecommendations && recommendationsError?.offset !== 0 && (
+              <div className="mt-6 flex items-center justify-center">
+                {hasMore ? (
+                  <button
+                    type="button"
+                    onClick={loadMoreRecommendations}
+                    disabled={isLoadingMore}
+                    className="recs-btn-secondary px-5 py-2.5 text-sm"
+                  >
+                    {isLoadingMore ? (
+                      <>
+                        <Loader2 aria-hidden="true" className="animate-spin" size={16} strokeWidth={2} />
+                        Loading...
+                      </>
+                    ) : (
+                      'Load more'
+                    )}
+                  </button>
+                ) : (
+                  <span className="text-sm text-slate-500">Showing all loaded matches</span>
+                )}
+              </div>
+            )}
           </>
         )}
       </div>

@@ -3,6 +3,9 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+import requests
+from fastapi import HTTPException
+
 from api.routes import recommendation_routes
 from api.services.recommendation_query_service import _build_recommendations_query
 
@@ -198,6 +201,21 @@ class RecommendationPagingTests(unittest.TestCase):
             response = recommendation_routes.get_recommendations_refresh_status(FakeRequest())
 
         self.assertEqual(response, {"is_refreshing": True})
+
+    def test_account_verification_timeout_is_retryable(self):
+        class FakeRequest:
+            session = {"plex_token": "token"}
+
+        with (
+            patch.object(recommendation_routes.requests, "get", side_effect=requests.Timeout) as account,
+            patch.object(recommendation_routes, "connect_db") as connect_db,
+            self.assertRaises(HTTPException) as exc,
+        ):
+            recommendation_routes.get_recommendations(FakeRequest())
+
+        self.assertEqual(exc.exception.status_code, 504)
+        self.assertEqual(account.call_args.kwargs["timeout"], 5)
+        connect_db.assert_not_called()
 
     def test_show_rollups_require_visible_recommendation_descendants(self):
         class FakeRequest:

@@ -120,8 +120,10 @@ def get_recommendations(
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     try:
-        plex_username = get_plex_username(token)
+        plex_username = get_plex_username(token, timeout=5)
         print("Resolved Plex username:", plex_username)
+    except requests.Timeout:
+        raise HTTPException(status_code=504, detail="Plex account verification timed out. Try again.") from None
     except Exception as exc:
         print("Error resolving Plex username:", str(exc))
         raise HTTPException(status_code=403, detail="Invalid token")
