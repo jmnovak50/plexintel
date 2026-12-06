@@ -19,7 +19,11 @@ from PIL import Image
 
 from api.db.connection import connect_db
 from api.services.app_settings import get_setting_value
-from api.services.poster_service import build_poster_url
+from api.services.poster_service import (
+    build_plex_item_url_from_context,
+    build_poster_url,
+    get_plex_item_url_context,
+)
 from api.services.user_sync_service import sync_users_from_tautulli
 from api.services.recommendation_query_service import _positive_label_array_sql, TITLE_TRAIT_DIMENSION_PREDICATE
 
@@ -162,7 +166,10 @@ class HtmlToTextParser(HTMLParser):
 
 
 def _is_safe_external_url(value: str) -> bool:
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
@@ -696,6 +703,12 @@ def _render_item_card(item: dict[str, Any]) -> str:
             "style=\"display:block;width:84px;max-width:25%;height:auto;aspect-ratio:2 / 3;object-fit:cover;"
             "background:#e2e8f0;border-radius:6px;margin:0 auto;\" />"
         )
+        plex_item_url = item.get("plex_item_url")
+        if plex_item_url and _is_safe_external_url(plex_item_url):
+            poster_html = (
+                f'<a href="{escape(plex_item_url, quote=True)}" target="_blank" rel="noopener noreferrer">'
+                f"{poster_html}</a>"
+            )
     else:
         poster_html = (
             "<div style=\"width:84px;height:126px;background:#e2e8f0;border-radius:6px;color:#64748b;"
@@ -896,6 +909,16 @@ def _build_preview_payload(
     else:
         _decorate_items_with_preview_posters(movies, unsubscribe_token=preference_row["unsubscribe_token"])
         _decorate_items_with_preview_posters(shows, unsubscribe_token=preference_row["unsubscribe_token"])
+
+    items_with_posters = [item for item in movies + shows if item.get("poster_src")]
+    if items_with_posters:
+        plex_context = get_plex_item_url_context()
+        for item in items_with_posters:
+            item["plex_item_url"] = build_plex_item_url_from_context(
+                item.get("rating_key"),
+                web_base_url=plex_context["web_base_url"] or "",
+                server_identifier=plex_context["server_identifier"],
+            )
 
     html = _render_digest_html(
         recipient_user=recipient_user,
@@ -1246,6 +1269,18 @@ def send_test_digest(
                 is_test=True,
                 poster_mode="cid",
             )
+            if not any(preview["counts"].values()):
+                _record_delivery(
+                    conn,
+                    run_id=run_id,
+                    delivery_type="test",
+                    recipient_username=admin_user["username"],
+                    recipient_email=admin_user["plex_email"],
+                    rendered_for_username=rendered_for_user["username"],
+                    status="skipped",
+                    error_message="No movie or show recommendations to send.",
+                )
+                continue
             try:
                 _send_email(
                     smtp_settings,
@@ -1376,7 +1411,7 @@ def run_scheduled_digest(*, force: bool = False, triggered_by: str | None = None
                 is_test=False,
                 poster_mode="cid",
             )
-            if preview["counts"]["movies"] == 0 and preview["counts"]["shows"] == 0 and not preview["message_html"]:
+            if not any(preview["counts"].values()):
                 _record_delivery(
                     conn,
                     run_id=run_id,
@@ -1385,7 +1420,7 @@ def run_scheduled_digest(*, force: bool = False, triggered_by: str | None = None
                     recipient_email=recipient["plex_email"],
                     rendered_for_username=recipient["username"],
                     status="skipped",
-                    error_message="No digest content to send.",
+                    error_message="No movie or show recommendations to send.",
                 )
                 continue
             try:
