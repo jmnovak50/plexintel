@@ -24,13 +24,14 @@ test('progress uses completed items or scored users with bounded percentages', (
   assert.deepEqual(stageProgress({completed: 2, expected: 5}), {completed: 2, expected: 5, percent: 40});
   assert.equal(stageProgress({users: 30, expected: 30}).percent, 100);
   assert.equal(stageProgress({completed: 0, expected: 0}), null);
+  assert.equal(stageProgress({completed: 10164, expected: 10215}).percent, 99);
   assert.equal(stageProgress({completed: 4, expected: 3}).percent, 100);
 });
 
 test('structured and plain logs remain readable with raw evidence available separately', () => {
   const output = readablePipelineLog('stdout:\n'+JSON.stringify({event: 'plexintel.pipeline-stage/1', stage_key: 'watch', status: 'started', elapsed_seconds: 12,
     message: 'Refreshing vectors', metrics: {completed: 2, expected: 5, reused: 0}})+'\nSource collection finished');
-  assert.match(output, /Watch embedding refresh · started · Refreshing vectors/);
+  assert.match(output, /Watch Embeddings · started · Refreshing vectors/);
   assert.match(output, /Completed: 2 · Expected: 5 · Reused: 0 · Elapsed: 12s/);
   assert.match(output, /Source collection finished/);
   assert.doesNotMatch(output, /"event"/);
@@ -70,15 +71,16 @@ test('stage durations treat legacy UTC timestamps consistently with explicit off
 });
 
 
-test('single-worker runs keep media embeddings under library synchronization', () => {
+test('single-worker runs retain separately recorded synchronization and embeddings', () => {
   const keys = ['source_sync','media_text','watch','users','training_data','train_model','score_model','shap','publication','verification','semantic_labels'];
   const details = keys.map(stage_key => ({stage_key,status: 'success',duration_seconds: 1,stdout_tail: stage_key+' log'}));
   details.find(s=>s.stage_key==='shap').duration_seconds=null;
   const stages = operatorStages([{stage_key: 'predictive_daily',status: 'success'}],details);
-  assert.equal(stages.filter(s=>!s.worker_output).length,8);
-  assert.equal(stages.some(s=>s.stage_key==='media_text'),false);
-  assert.match(stages[0].label,/Library synchronization and media embeddings/);
-  assert.equal(stages[0].duration_seconds,2);
+  assert.equal(stages.filter(s=>!s.worker_output).length,9);
+  assert.deepEqual(stages.slice(0,4).map(s=>s.label),[
+    'Library synchronization','Media Embeddings','Watch Embeddings','User Embeddings']);
+  assert.equal(stages[0].duration_seconds,1);
+  assert.equal(stages[1].duration_seconds,1);
   assert.equal(stages.filter(s=>s.worker_output).length,1);
   assert.equal(stages.find(s=>s.stage_key==='score_model').stdout_tail,'score_model log');
   assert.equal(stages.find(s=>s.stage_key==='publication').stdout_tail,'publication log');
@@ -88,30 +90,34 @@ test('single-worker runs keep media embeddings under library synchronization', (
   assert.deepEqual(operatorStages(legacy),legacy);
 });
 
-test('labeling is the eighth independent stage for every operational outcome', () => {
+test('labeling remains independent for every operational outcome', () => {
   const keys=['source_sync','media_text','watch','users','training_data','train_model','score_model','shap','publication','verification','semantic_labels'];
   for (const status of ['pending','started','skipped','success','failed','cancelled','not_recorded']) {
     const details=keys.map(stage_key=>({stage_key,status:stage_key==='semantic_labels'?status:'success',duration_seconds:stage_key==='semantic_labels'?12:1}));
     const stages=operatorStages([{stage_key:'predictive_daily',status:'success'}],details).filter(s=>!s.worker_output);
-    assert.equal(stages.length,8);
-    assert.equal(stages[7].stage_key,'semantic_labels');
-    assert.equal(stages[7].status,status);
-    assert.equal(stages[7].duration_seconds,12);
-    assert.equal(stages[6].status,'success');
-    assert.equal(stages[6].duration_seconds,2);
+    assert.equal(stages.length,9);
+    assert.equal(stages[8].stage_key,'semantic_labels');
+    assert.equal(stages[8].status,status);
+    assert.equal(stages[8].duration_seconds,12);
+    assert.equal(stages[7].status,'success');
+    assert.equal(stages[7].duration_seconds,2);
   }
 });
 
-test('combined library stage retains embedding progress and errors', () => {
+test('media owns its active progress, timing and terminal outcome', () => {
   const grouped=operatorStages([{stage_key:'predictive_daily',status:'started'}],[
     {stage_key:'source_sync',status:'success',duration_seconds:3,metrics:{quarantined:1}},
     {stage_key:'media_text',status:'started',duration_seconds:4,timing_active:true,metrics:{completed:2,expected:5}}]);
-  assert.equal(grouped[0].status,'started');
-  assert.equal(grouped[0].timing_active,true);
-  assert.equal(grouped[0].duration_seconds,7);
-  assert.deepEqual(stageProgress(grouped[0].metrics),{completed:2,expected:5,percent:40});
-  assert.equal(operatorStages([{stage_key:'predictive_daily',status:'failed'}],[
-    {stage_key:'source_sync',status:'success'},{stage_key:'media_text',status:'failed'}])[0].status,'failed');
+  assert.equal(grouped[0].status,'success');
+  assert.equal(grouped[0].duration_seconds,3);
+  assert.equal(grouped[1].status,'started');
+  assert.equal(grouped[1].timing_active,true);
+  assert.equal(grouped[1].duration_seconds,4);
+  assert.deepEqual(stageProgress(grouped[1].metrics),{completed:2,expected:5,percent:40});
+  for (const status of ['failed','cancelled']) {
+    assert.equal(operatorStages([{stage_key:'predictive_daily',status}],[
+      {stage_key:'source_sync',status:'success'},{stage_key:'media_text',status}])[1].status,status);
+  }
 });
 
 test('grouped verification failure and active scoring remain visible', () => {

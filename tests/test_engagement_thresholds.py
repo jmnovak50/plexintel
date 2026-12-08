@@ -174,7 +174,19 @@ def test_preparation_propagates_policy_without_changing_feature_contract(monkeyp
     encoder=Mock(identity=inputs['contract']['encoder']);plex=Mock();plex.catalog.return_value=[]
     policy={'training.engagement_threshold':.7,'training.negative_engagement_threshold':.4}
     pending=Mock();pending.population.return_value=0
-    result=prepare.prepare(Mock(),dict(media=[],events=[],feedback=[],as_of=NOW.isoformat()),plex,encoder,{},policy=policy,pending=pending)
+    boundaries=[]
+    plex.catalog.side_effect=lambda: boundaries.append('catalog') or []
+    canonical_titles=prepare.CanonicalTitles
+    def index_media(media):
+        boundaries.append('index')
+        return canonical_titles(media)
+    monkeypatch.setattr(prepare,'CanonicalTitles',index_media)
+    def progress(key, **metrics):
+        boundaries.append((key,'complete' if 'seconds' in metrics else 'started'))
+    result=prepare.prepare(Mock(),dict(media=[],events=[],feedback=[],as_of=NOW.isoformat()),plex,encoder,{},
+                           policy=policy,pending=pending,progress=progress)
+    assert boundaries[:8]==[('media_text','started'),'catalog','index',('media_text','complete'),
+                            ('watch','started'),('watch','complete'),('users','started'),('users','complete')]
     assert received[0]['label_thresholds']==result[-1]['label_thresholds']==engagement_thresholds(.7,.4)
     baseline=specification(encoder.identity)
     baseline.update(identity_policy=IDENTITY_POLICY,supervision_policy=SUPERVISION_POLICY)

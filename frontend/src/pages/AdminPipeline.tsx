@@ -135,7 +135,13 @@ export function PipelineStageCard({ st, runId, activeRun = false }: { st: Pipeli
         let page: StageLogs;
         let resets = 0;
         while (true) {
-          const response = await fetch(`/api/admin/pipeline/runs/${runId}/stages/${encodeURIComponent(st.stage_key)}/logs?stdout_offset=${outOffset}&stderr_offset=${errOffset}&view=${recordedView ? 'recorded' : 'operator'}`, {
+          const query = new URLSearchParams({
+            stdout_offset: String(outOffset),
+            stderr_offset: String(errOffset),
+            view: recordedView ? 'recorded' : 'operator',
+          });
+          if (st.stage_key === "source_sync") query.set("exact", "true");
+          const response = await fetch(`/api/admin/pipeline/runs/${runId}/stages/${encodeURIComponent(st.stage_key)}/logs?${query}`, {
             credentials: 'include', cache: 'no-store', signal: controller.signal,
           });
           if (!response.ok) throw new Error(`Unable to load stage output (${response.status})`);

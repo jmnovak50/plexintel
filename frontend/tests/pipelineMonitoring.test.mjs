@@ -24,7 +24,7 @@ test('stages have separate collapsible stdout, timing and compact progress', () 
     metrics: {completed: 2,expected: 5,inferred: 2,reused: 0},
     stdout_tail: JSON.stringify({event: 'plexintel.pipeline-stage/1',stage_key: 'media_text',status: 'started',metrics: {completed: 2}})});
   assert.match(html, /font-mono/);
-  assert.match(html, /Media-text embedding refresh/);
+  assert.match(html, /Media Embeddings/);
   assert.match(html, /12s/);
   assert.match(html, /<pre/);
   assert.match(html, /Completed: 2/);

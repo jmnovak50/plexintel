@@ -144,6 +144,8 @@ def stage_line(value):
             'quality_passed':'Statistical checks satisfied','quality_warning_count':'Statistical warnings (non-blocking)',
             'chronological_balanced_accuracy':'Chronological balanced accuracy',
             'chronological_average_precision':'Chronological average precision','show_balanced_accuracy':'Show-heldout balanced accuracy'}
+    if key in ('media_text','watch'):
+        labels['pending_retained']='Pending vectors before publication'
     details=' · '.join(labels.get(k,k.replace('_',' ').capitalize())+': '+scalar(v) for k,v in metrics.items() if k!='seconds')
     return ('✅ ' if status=='success' else '📊 ')+name+(' complete' if status=='success' else '')+(' — '+details if details else '.')
 

@@ -27,6 +27,7 @@ def admin_pipeline_stage_logs(
     stderr_offset: int = Query(0, ge=0),
     limit: int = Query(131072, ge=1, le=131072),
     view: Literal['operator','recorded'] = 'operator',
+    exact: bool = False,
     admin_user=Depends(require_admin),
 ):
     from api.services.pipeline_logs import get_stage_logs
@@ -34,7 +35,7 @@ def admin_pipeline_stage_logs(
     if run is None:raise HTTPException(status_code=404, detail="Run not found")
     try:
         payload = get_stage_logs(run, stage_key, stdout_offset=stdout_offset,
-                                 stderr_offset=stderr_offset, limit=limit, view=view)
+                                 stderr_offset=stderr_offset, limit=limit, view=view, exact=exact)
     except KeyError:
         raise HTTPException(status_code=404, detail="Stage not found") from None
     except OSError:

@@ -90,6 +90,8 @@ def prepare(conn,snapshot,plex,encoder,associations,*,allow_stored_history=False
     inputs=dict(contract=spec,contract_hash=fingerprint(spec),feature_space_id=fingerprint(spec),snapshot=snapshot,
         label_thresholds=configured_engagement_thresholds(policy))
     sources={str(row['rating_key']):row for row in snapshot['media']}
+    started=time.monotonic()
+    progress('media_text',completed=0,expected=len(sources))
     resolver=Resolver(plex,sources,associations)
     resolver.catalog=[];revisions={}
     for row in plex.catalog():
@@ -97,8 +99,6 @@ def prepare(conn,snapshot,plex,encoder,associations,*,allow_stored_history=False
         if row.get('updatedAt') is not None:
             revisions[str(row['ratingKey'])]=fingerprint({k:row.get(k) for k in
                 ('updatedAt','guid','type','parentRatingKey','grandparentRatingKey')})
-    started=time.monotonic()
-    progress('media_text',completed=0,expected=len(sources))
     old=cache(conn,'media_text');media={};stats=Counter(published_reused=0,pending_reused=0,inferred=0,durably_persisted=0)
     for key,source in sources.items():
         previous=(old.get(key) or {}).get('provenance',{}).get('source',{})
@@ -123,8 +123,9 @@ def prepare(conn,snapshot,plex,encoder,associations,*,allow_stored_history=False
         media[key]=refresh_vector(spec,'media_text',key,source,media_text(source['metadata']),old,encoder,stats,log=item_log,pending=pending,
             observe=lambda:progress('media_text',completed=len(media),expected=len(sources),**stats))
         progress('media_text',completed=len(media),expected=len(sources),**stats)
-    progress('media_text',seconds=time.monotonic()-started,pending_retained=pending.population('media_text'))
+    retained=pending.population('media_text')
     identity=CanonicalTitles(media)
+    progress('media_text',seconds=time.monotonic()-started,pending_retained=retained)
     started=time.monotonic()
     progress('watch',completed=0,expected=len(snapshot['events']))
     old=cache(conn,'watch');watches={};stats=Counter(published_reused=0,pending_reused=0,inferred=0,durably_persisted=0)
@@ -137,7 +138,8 @@ def prepare(conn,snapshot,plex,encoder,associations,*,allow_stored_history=False
         watches[watch]=refresh_vector(spec,'watch',watch,event,watch_text(event,media[key]['source']['metadata']),old,encoder,stats,
             log=item_log,pending=pending,observe=lambda:progress('watch',completed=len(watches),expected=len(snapshot['events']),**stats))
         progress('watch',completed=len(watches),expected=len(snapshot['events']),**stats)
-    progress('watch',seconds=time.monotonic()-started,pending_retained=pending.population('watch'))
+    retained=pending.population('watch')
+    progress('watch',seconds=time.monotonic()-started,pending_retained=retained)
     started=time.monotonic()
     progress('users',users=0)
     users={};blocked=0

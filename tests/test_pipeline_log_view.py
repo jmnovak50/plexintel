@@ -23,14 +23,19 @@ def test_durable_embedding_events_remain_stage_owned_and_distinguish_completion(
          event('publication')+item('publication','pending_reconciled',pending_backup_covered=2,pending_obsolete=1,
                                   pending_invalid_removed=1,pending_retained=3,pending_cleanup_seconds=.1)+event('publication','success'))
     run=fixture(tmp_path,monkeypatch,raw,keys=('source_sync','media_text','watch','publication'))
-    media=logs.get_stage_logs(run,'source_sync')['stdout']['text']
+    media=logs.get_stage_logs(run,'media_text')['stdout']['text']
+    sync=logs.get_stage_logs(run,'source_sync',exact=True)['stdout']['text']
+    combined=logs.get_stage_logs(run,'source_sync')['stdout']['text']
     watch=logs.get_stage_logs(run,'watch')['stdout']['text']
     publication=logs.get_stage_logs(run,'publication')['stdout']['text']
     assert 'durable pending embedding reused' in media
+    assert 'durable pending embedding reused' in combined
+    assert 'durable pending embedding reused' not in sync
     assert media.index('awaiting durable persistence')<media.index('— durably persisted')
     assert 'pending reuse candidate invalid' in watch and 'durable persistence failed' in watch
     assert 'verified last-good backup' in publication and '3 retained' in publication
     assert 'persistence failed' not in media and 'Pending inference reconciled' not in media
+    assert 'Checking watch embeddings' not in media and 'Checking watch embeddings' not in sync
     worker=logs.get_stage_logs(run,'predictive_daily')['stdout']['text']
     assert 'durable pending embedding' not in worker and 'Pending inference reconciled' not in worker
 
@@ -247,5 +252,6 @@ def test_stage_route_is_admin_only_bounded_and_no_global_route(monkeypatch):
     params={p['name']:p['schema'] for p in operation['parameters']}
     assert params['stdout_offset']['minimum']==0 and params['limit']['maximum']==131072
     assert params['view']['enum']==['operator','recorded']
+    assert params['exact']['default'] is False
     route=next(r for r in routes.router.routes if r.path.endswith('/{stage_key}/logs'))
     assert routes.require_admin in [d.call for d in route.dependant.dependencies]
