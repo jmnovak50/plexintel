@@ -1,10 +1,10 @@
 import { parseTimestamp } from '../lib/dateTime';
 
 export const stageLabels: Record<string, string> = {
-  source_sync: "Library synchronization and media embeddings",
-  media_text: "Media-text embedding refresh",
-  watch: "Watch embedding refresh",
-  users: "User-profile reconstruction",
+  source_sync: "Library synchronization",
+  media_text: "Media Embeddings",
+  watch: "Watch Embeddings",
+  users: "User Embeddings",
   training_data: "Training data preparation",
   train_model: "Model training and quality validation",
   score_model: "Recommendation scoring",
@@ -66,7 +66,8 @@ export function stageProgress(metrics?: Record<string, number | boolean>) {
   const expected = metrics?.expected;
   if (typeof completed !== "number" || typeof expected !== "number" ||
       !Number.isFinite(completed) || !Number.isFinite(expected) || completed < 0 || expected <= 0) return null;
-  return { completed, expected, percent: Math.min(100, Math.round(completed / expected * 100)) };
+  const percent = completed >= expected ? 100 : Math.min(99, Math.round(completed / expected * 100));
+  return { completed, expected, percent };
 }
 
 export function readablePipelineLog(text: string | null | undefined): string {
@@ -120,21 +121,21 @@ export function operatorStages<T extends LogStage>(stages: T[], details?: T[]): 
   if (!recorded.length) return stages;
   // SHAP runs within scoring and verification completes publication. Optional
   // labeling has its own outcome and must never change publication's status.
-  const groups = [["source_sync", "media_text"], ["watch"], ["users"], ["training_data"],
+  const groups = [["source_sync"], ["media_text"], ["watch"], ["users"], ["training_data"],
     ["train_model"], ["score_model", "shap"], ["publication", "verification"], ["semantic_labels"]];
   const grouped = groups.flatMap(keys => {
     const children = keys.map(key => recorded.find(s => s.stage_key === key)).filter((s): s is T => !!s);
     if (!children.length) return [];
     const primary = children[0];
+    const label = stageLabels[primary.stage_key];
+    if (children.length === 1) return [{ ...primary, label }];
     const required = children;
     const status = required.find(s => s.status === "failed" || s.status === "cancelled")?.status
       || (required.some(s => s.status === "started") ? "started" : primary.status);
     const active = required.find(s => s.status === "started");
     const timed = required.filter(s => s.stage_key !== "shap" || (s.timing_known !== false && s.duration_seconds != null));
     const known = timed.every(s => s.timing_known !== false && s.duration_seconds != null);
-    return [{ ...primary, status,
-      ...(keys[0] === "source_sync" ? { label: stageLabels.source_sync,
-        metrics: children.find(s => s.stage_key === "media_text")?.metrics ?? primary.metrics } : {}),
+    return [{ ...primary, label, status,
       duration_seconds: known ? timed.reduce((total,s) => total + s.duration_seconds!, 0) : primary.duration_seconds,
       timing_active: active?.timing_active ?? false,
       observed_at: active?.observed_at ?? primary.observed_at,

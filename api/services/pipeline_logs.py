@@ -273,7 +273,7 @@ def _stream_page(text, offset, limit, source, note=None):
                 identity=hashlib.sha256(text[:256].encode()).hexdigest())
 
 
-def get_stage_logs(run, stage_key, *, stdout_offset=0, stderr_offset=0, limit=PAGE_CHARS, log_path=None, view="operator"):
+def get_stage_logs(run, stage_key, *, stdout_offset=0, stderr_offset=0, limit=PAGE_CHARS, log_path=None, view="operator", exact=False):
     """Read complete available streams in bounded pages, preserving within-stage order."""
     if view not in ('operator','recorded'):raise ValueError('Unknown log view')
     rows = run.get('stages') or []
@@ -301,8 +301,9 @@ def get_stage_logs(run, stage_key, *, stdout_offset=0, stderr_offset=0, limit=PA
         except OSError:pass
     with _INDEX_LOCK:
         output,sources,present,item_stages,supplemental = _index_files(run['run_id'],tuple(sorted(physical)),keys,tuple(files),combined,view)
-    children = {child for parent,group in GROUPS.items() for child in group if child != parent}
-    lookup = 'exact:'+stage_key if workers and stage_key in children else stage_key
+    group = GROUPS.get(stage_key,(stage_key,)) if workers and not exact else (stage_key,)
+    exact_keys = {child for parent,group in GROUPS.items() for child in group if exact or child != parent}
+    lookup = 'exact:'+stage_key if workers and stage_key in exact_keys else stage_key
     streams = {}
     for stream,offset in [('stdout',stdout_offset),('stderr',stderr_offset)]:
         text = output.get((lookup,stream),'')
@@ -310,7 +311,7 @@ def get_stage_logs(run, stage_key, *, stdout_offset=0, stderr_offset=0, limit=PA
         note = None
         if not text:
             values = []
-            for key in (GROUPS.get(stage_key,(stage_key,)) if workers and stage_key not in WORKERS else (stage_key,)):
+            for key in group:
                 row = next((r for r in rows if r['stage_key']==key),None)
                 if not row:row = next((r for r in details if r['stage_key']==key),None)
                 raw = (row or {}).get(stream+'_tail')
@@ -330,7 +331,7 @@ def get_stage_logs(run, stage_key, *, stdout_offset=0, stderr_offset=0, limit=PA
             note=note or 'Ambiguous retained filenames were not guessed; only exactly associated output is shown.'
         if stream == 'stdout' and workers:
             missing = None
-            if stage_key in ('source_sync','media_text') and 'media_text' in valid and 'media_text' not in item_stages:
+            if 'media_text' in group and 'media_text' in valid and 'media_text' not in item_stages:
                 missing='Per-title embedding decisions were not retained in this execution’s logs; totals cannot identify which titles were embedded or reused.'
             elif stage_key == 'score_model' and 'score_model' not in item_stages:
                 missing='Per-user scoring and ranked SHAP log lines were not retained in this execution’s logs; the available completion diagnostics are shown below.'
@@ -340,5 +341,5 @@ def get_stage_logs(run, stage_key, *, stdout_offset=0, stderr_offset=0, limit=PA
                 note=' '.join(filter(None,(note,missing)))
         streams[stream] = _stream_page(text, max(0,int(offset)),min(PAGE_CHARS,max(1,int(limit))),source,note)
         streams[stream]['has_supplement'] = (lookup,stream) in supplemental
-        streams[stream]['has_item_details'] = bool(set(GROUPS.get(stage_key,(stage_key,))) & item_stages)
+        streams[stream]['has_item_details'] = bool(set(group) & item_stages)
     return dict(run_id=run['run_id'],stage_key=stage_key,**streams)
