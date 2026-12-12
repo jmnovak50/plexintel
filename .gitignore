@@ -41,6 +41,7 @@ xgb_model.pkl
 artifacts/seerr-exploration/
 .env.*
 !.env.example
+.migration/
 
 # Local embedding migration outputs and operator notes
 /artifacts/embeddinggemma2/*.json
