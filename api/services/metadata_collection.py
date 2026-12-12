@@ -1,4 +1,5 @@
 """Existing importer orchestration with explicit coverage and transaction outcomes."""
+from functools import cache
 import json
 import psycopg2
 from uuid import uuid4
@@ -216,25 +217,70 @@ def ingest_keys(adapter, conn, inventory, *, dry_run=False):
     return stats
 
 
-def repair_guids(adapter, conn, *, dry_run=False):
-    result = dict(applied=0, unchanged=0, previewed=0, failed=0)
+def repair_guids(adapter, conn, *, dry_run=False, inventory=None):
+    result = dict(applied=0, unchanged=0, previewed=0, deferred=0, failed=0)
     with conn.cursor() as cur:
-        cur.execute("SELECT rating_key FROM public.library WHERE plex_guid IS NULL OR btrim(plex_guid)='' ORDER BY rating_key")
-        keys = [metadata.row_dict(cur,x)['rating_key'] for x in cur.fetchall()]
+        # All supported identifiers have a scheme. The final check handles
+        # Unicode blanks consistently without depending on the database locale.
+        cur.execute("""SELECT rating_key, media_type, plex_guid FROM public.library
+            WHERE plex_guid IS NULL OR plex_guid NOT LIKE '%://%'
+               OR (media_type IN ('season', 'episode') AND plex_guid = 'local://' || rating_key::text)
+            ORDER BY CASE media_type WHEN 'show' THEN 0 WHEN 'season' THEN 1 WHEN 'episode' THEN 3 ELSE 2 END,
+                     rating_key""")
+        candidates = [metadata.row_dict(cur, row) for row in cur.fetchall()]
     conn.rollback()
-    for key in keys:
+    discovered = None if inventory is None else {key for key, _ in inventory}
+    previewed_parent_guids = {}
+
+    def fetch(key):
+        return adapter.fetch_tautulli_data('get_metadata', {'rating_key': key})
+
+    # Shares detailed parent responses with their own repair and all siblings.
+    fetch_parent = cache(fetch)
+    for row in candidates:
+        key, kind = row['rating_key'], row['media_type']
+        state = metadata.guid_state(kind, key, row['plex_guid'])
+        if state not in ('missing', 'provisional'):
+            continue
+        provisional = state == 'provisional'
+        if provisional and discovered is not None and key not in discovered:
+            result['deferred'] += 1
+            continue
         try:
-            raw = adapter.fetch_tautulli_data('get_metadata', {'rating_key':key})
-            with conn.cursor() as cur: plan = metadata.guid_plan(cur, key, raw)
+            raw = fetch_parent(key) if kind in ('show', 'season') else fetch(key)
+            with conn.cursor() as cur:
+                plan = metadata.guid_plan(cur, key, raw, fetch_parent=fetch_parent,
+                                          previewed_parent_guids=previewed_parent_guids)
             conn.rollback()
-            if plan is None: result['unchanged'] += 1; continue
-            if dry_run: result['previewed'] += 1; continue
+            if plan is None:
+                if provisional and metadata.guid_state(kind, key, raw.get('guid')) in ('missing', 'provisional'):
+                    result['deferred'] += 1
+                    print(json.dumps(dict(event='metadata_guid_completion', rating_key=key,
+                                          status='deferred', reason='unresolved_identity')))
+                else:
+                    result['unchanged'] += 1
+                continue
+            if dry_run:
+                if kind in ('show', 'season'):
+                    previewed_parent_guids[key] = (plan['expected_identity']['plex_guid'], plan['fields']['plex_guid'])
+                result['previewed'] += 1
+                print(json.dumps(dict(event='metadata_guid_completion', rating_key=key,
+                                      status='would_apply', reason=plan['reason'], fields=sorted(plan['fields']))))
+                continue
             with conn.cursor() as cur: outcome = metadata.apply_plan(cur, plan)
-            metadata.commit_metadata(conn,key,plan['operation_id']); result['applied' if outcome in ('applied','replayed') else 'unchanged'] += 1
+            metadata.commit_metadata(conn, key, plan['operation_id'])
+            result['applied' if outcome in ('applied','replayed') else 'unchanged'] += 1
+            print(json.dumps(dict(event='metadata_guid_completion', rating_key=key, status=outcome,
+                                  reason=plan['reason'], operation_id=plan['operation_id'])))
         except metadata.CommitUncertain: raise
+        except metadata.IncompleteMetadata as exc:
+            conn.rollback()
+            result['deferred'] += 1
+            print(json.dumps(dict(event='metadata_guid_completion', rating_key=key, status='deferred',
+                                  reason=metadata.error_code(exc), field=exc.field)))
         except Exception as exc:
             conn.rollback(); result['failed'] += 1
-            print(json.dumps(dict(event='metadata_guid_completion',rating_key=key,status='deferred',reason=type(exc).__name__)))
+            print(json.dumps(dict(event='metadata_guid_completion',rating_key=key,status='failed',reason=metadata.error_code(exc))))
     return result
 
 
@@ -263,7 +309,7 @@ def run(adapter, *, mode, dry_run=False):
             with conn.cursor() as cur: inventory += missing_headers(cur)
             conn.rollback(); result['coverage']='complete'
             result['metadata'] = ingest_keys(adapter, conn, inventory, dry_run=dry_run)
-            if mode=='incremental': result['guid_completion']=repair_guids(adapter,conn,dry_run=dry_run)
+            if mode=='incremental': result['guid_completion']=repair_guids(adapter,conn,dry_run=dry_run,inventory=inventory)
         except metadata.CommitUncertain as exc:
             try: conn.rollback()
             except Exception: pass
@@ -293,7 +339,8 @@ def run(adapter, *, mode, dry_run=False):
                 conn.rollback(); result['history']='failed'
         result['ok'] = result['coverage']=='complete' and result['metadata']['failed']==0 and result.get('guid_completion',{}).get('failed',0)==0 and result['users']!='failed' and result['history']!='failed'
         result['metadata_coverage'] = 'incomplete' if result['metadata']['failed'] else 'partial' if result['metadata']['deferred'] else 'complete'
-        result['status'] = 'failed' if not result['ok'] else 'completed_with_deferrals' if result['metadata']['deferred'] else 'complete'
+        deferrals = result['metadata']['deferred'] + result.get('guid_completion', {}).get('deferred', 0)
+        result['status'] = 'failed' if not result['ok'] else 'completed_with_deferrals' if deferrals else 'complete'
         if result['metadata']['deferred']:
             print(f"⚠️ {result['metadata']['deferred']} new title(s) deferred for incomplete source metadata; "
                   'left unaccepted for retry during normal ingestion. See metadata_acceptance events for keys and reasons.',flush=True)

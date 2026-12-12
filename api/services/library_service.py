@@ -53,10 +53,11 @@ def ensure_library_guid(cur, rating_key: int) -> Optional[dict]:
     if not item:
         return None
 
-    if item.get("plex_guid"):
+    from api.services.metadata_ingestion import apply_plan, guid_plan, guid_state, TV_LINEAGE
+    state = guid_state(item['media_type'], rating_key, item['plex_guid'])
+    if state != 'missing' and not (state == 'provisional' and item['media_type'] in TV_LINEAGE):
         return item
 
-    from api.services.metadata_ingestion import guid_plan, apply_plan
     # Fetch before acquiring metadata write locks. The caller owns commit.
     try:
         raw = fetch_tautulli_metadata(rating_key)
@@ -64,7 +65,7 @@ def ensure_library_guid(cur, rating_key: int) -> Optional[dict]:
         return item
     cur.execute('SAVEPOINT metadata_guid_completion')
     try:
-        plan = guid_plan(cur, rating_key, raw, operator='feedback')
+        plan = guid_plan(cur, rating_key, raw, operator='feedback', fetch_parent=fetch_tautulli_metadata)
         if plan:
             apply_plan(cur, plan)
         item = load_library_item(cur, rating_key)

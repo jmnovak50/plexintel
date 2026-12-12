@@ -219,6 +219,149 @@ def test_public_only_complete_repeat_partial_failure_and_last_good(db,tmp_path,m
     assert digest(db)==before
 
 
+def test_incremental_guid_maturation_regenerates_changed_inputs_and_reconsiders_eligibility(db, tmp_path, monkeypatch):
+    import api.predictive.runner as runner
+    from pgvector.psycopg2 import register_vector
+    from api.predictive.eligibility_quarantine import AUDITED_EPISODES, FRIENDS_IDENTITY
+    from api.predictive.features import unseen_candidate_keys
+    from api.predictive.prepare import prepare
+    from api.predictive.publication import stage_vectors
+    from api.predictive.recovery import CanonicalTitles
+    from api.services import metadata_collection
+    from tests.test_metadata_ingestion import adapter, raw
+
+    register_vector(db)
+    initial, plex, encoder = populate(db)
+    movies = {str(row['rating_key']): plex.metadata(row['rating_key']) for row in initial['media']}
+    series, season, episode, reuse, friends = 28000, 28001, 28002, 28003, 29000
+    tv = {series: raw(series, 'show'), friends: raw(friends, 'show')}
+    tv[friends]['guid'] = FRIENDS_IDENTITY.removeprefix('show:')
+    tv[season] = raw(season, 'season', parent_rating_key=series, media_index=3)
+    for key, number in ((episode, 1), (reuse, 2)):
+        tv[key] = raw(key, 'episode', parent_rating_key=season, grandparent_rating_key=series,
+                      parent_media_index=3, media_index=number)
+    for key, (season_number, number) in AUDITED_EPISODES.items():
+        parent = friends + season_number
+        if parent not in tv:
+            tv[parent] = raw(parent, 'season', parent_rating_key=friends, media_index=season_number)
+        tv[int(key)] = raw(int(key), 'episode', parent_rating_key=parent, grandparent_rating_key=friends,
+                           parent_media_index=season_number, media_index=number)
+        tv[int(key)]['guid'] = f'local://{key}'
+
+    aliases = dict(rating_key='ratingKey', media_type='type', guid='guid', title='title', summary='summary',
+                   duration='duration', year='year', parent_rating_key='parentRatingKey',
+                   grandparent_rating_key='grandparentRatingKey', parent_media_index='parentIndex', media_index='index')
+    with db.cursor() as cur:
+        cur.execute(Path('api/db/migrations/optional/metadata_ingestion/001_contract.sql').read_text())
+        cur.execute('CREATE TABLE operational_probe(label text)')
+        for key, row in tv.items():
+            kind = row['media_type']
+            local_guid = f'local://{key}' if key in (season, episode, reuse) else row['guid']
+            current = {target: row[field] for field, target in aliases.items()
+                       if field in row and row[field] is not None}
+            movies[str(key)] = dict(current, guid=local_guid, updatedAt=1)
+            parent = row.get('parent_rating_key')
+            show = row.get('grandparent_rating_key') if kind == 'episode' else parent if kind == 'season' else key
+            season_number = row.get('parent_media_index') if kind == 'episode' else row.get('media_index')
+            cur.execute('''INSERT INTO library(rating_key, media_type, plex_guid, title, summary, year, duration,
+                parent_rating_key, show_rating_key, season_number, episode_number)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+                (key, kind, local_guid, row['title'], row['summary'], row['year'], row['duration'],
+                 parent, show, season_number, row.get('media_index') if kind == 'episode' else None))
+        cur.execute('''INSERT INTO watch_history(watch_id,username,rating_key,watched_at,played_duration,percent_complete)
+            VALUES (2000,'viewer-two',%s,'2020-04-01',4800,80)''', (episode,))
+        cur.execute('''INSERT INTO user_feedback(username,rating_key,feedback,suppress,created_at,modified_at)
+            VALUES ('viewer-one',14808,'never_watch',true,'2020-04-01','2020-04-01')''')
+    db.commit()
+
+    def availability(config, snapshot):
+        for event in snapshot['events']:
+            event['verified_started_at'] = event['watched_at']
+            event['available_at'] = (datetime.fromisoformat(event['watched_at']) + timedelta(hours=1)).isoformat()
+
+    plex.catalog.side_effect = lambda: list(movies.values())
+    plex.metadata.side_effect = lambda key: movies[str(key)]
+    policy = initial['_fixture_policy']
+    before = source.read_snapshot(db)
+    before['as_of'] = initial['as_of']
+    availability(policy, before)
+    db.rollback()
+    _, old_media, old_watches, _, _, _ = prepare(db, before, plex, encoder, {}, policy=policy)
+    before_identity = CanonicalTitles(old_media)
+    assert str(episode) in before_identity.errors and str(reuse) in before_identity.errors
+    scopes = set()
+    assert str(episode) not in unseen_candidate_keys(old_media, before['events'], before['feedback'],
+                                                    'viewer-one', before_identity, quarantined_groups=scopes)
+    assert scopes == {FRIENDS_IDENTITY}
+    install_staging(db)
+    stage_vectors(db, old_media, old_watches, {})
+    with db.cursor() as cur:
+        cur.execute('''INSERT INTO public.media_embeddings SELECT * FROM pg_temp.prepared_media_embeddings;
+                       INSERT INTO public.watch_embeddings SELECT * FROM pg_temp.prepared_watch_embeddings''')
+    db.commit()
+
+    tv[episode].update(title='Official episode title', summary='New synopsis')
+    for key in (season, episode, reuse):
+        movies[str(key)].update(guid=tv[key]['guid'], title=tv[key]['title'], summary=tv[key]['summary'], updatedAt=2)
+    calls = []
+    collector = adapter(db)
+    collector.get_library_media_info = lambda section_id: [tv[series], tv[friends]] if section_id == 2 else []
+    collector.get_children_metadata = lambda key: [row for row in tv.values() if row.get('parent_rating_key') == int(key)]
+
+    def fetch(command, params):
+        assert command == 'get_metadata'
+        key = params['rating_key']
+        calls.append(key)
+        return tv[key]
+
+    collector.fetch_tautulli_data = fetch
+    subprocess_run = runner.subprocess.run
+
+    def collect(args, **kwargs):
+        if Path(args[1]).name == 'fetch_tautulli_data.py':
+            assert args[2:] == ['--mode', 'incremental', '--no-embeddings']
+            result = metadata_collection.run(collector, mode='incremental')
+            assert result['ok'] and result['guid_completion']['applied'] == 3
+            assert result['guid_completion']['deferred'] == len(AUDITED_EPISODES)
+            return runner.subprocess.CompletedProcess(args, 0)
+        return subprocess_run(args, **kwargs)
+
+    prepared = []
+
+    def capture(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        prepared.append(result)
+        return result
+
+    monkeypatch.setattr(runner.subprocess, 'run', collect)
+    monkeypatch.setattr(runner.source, 'settings', lambda: policy)
+    monkeypatch.setattr(runner.source, 'event_availability', availability)
+    monkeypatch.setattr(runner, 'prepare', capture)
+    prior_calls = encoder.calls
+    plex.reset_mock()
+    result = run(db, tmp_path, plex=plex, encoder=encoder, label=False, output=lambda _: None)
+    assert result['verified'] and result['counts']['recommendations'] > 0
+    assert result['counts']['training_data'] > 0
+    assert calls[:2] == [season, series]
+    assert sorted(calls) == sorted([series, season, episode, reuse, *map(int, AUDITED_EPISODES)])
+    assert {str(call.args[0]) for call in plex.metadata.call_args_list} == set(map(str, (series, season, episode, reuse)))
+    assert plex.catalog.call_count == 1
+    assert encoder.calls - prior_calls == 2  # One changed media payload and its watch payload.
+    inputs, media, watches, _, _, _ = prepared[0]
+    assert media[str(episode)]['input_hash'] != old_media[str(episode)]['input_hash']
+    assert watches['2000']['input_hash'] != old_watches['2000']['input_hash']
+    for key in map(str, (season, reuse)):
+        assert media[key]['input_hash'] == old_media[key]['input_hash']
+        assert media[key]['vector_sha256'] == old_media[key]['vector_sha256']
+        assert media[key]['source']['_revision'] != old_media[key]['source']['_revision']
+    identity = CanonicalTitles(media)
+    scopes = set()
+    candidates = unseen_candidate_keys(media, inputs['snapshot']['events'], inputs['snapshot']['feedback'],
+                                       'viewer-one', identity, quarantined_groups=scopes)
+    assert {str(episode), str(reuse)} <= set(candidates)
+    assert set(AUDITED_EPISODES) <= identity.errors.keys() and scopes == {FRIENDS_IDENTITY}
+
+
 def test_writer_conflicts_fail_before_work(db):
     other=psycopg2.connect(db.dsn)
     try:

@@ -25,6 +25,15 @@ FIELDS = ('title','year','duration','media_type','summary','rating','added_at',
 RELATIONS = {'actors': ('media_actors','actors','actor_id'),
              'directors': ('media_directors','directors','director_id'),
              'genres': ('media_genres','genres','genre_id')}
+TV_LINEAGE = {
+    'season': {'parent_rating_key': 'parent_rating_key', 'show_rating_key': 'parent_rating_key',
+               'season_number': 'media_index'},
+    'episode': {'parent_rating_key': 'parent_rating_key', 'show_rating_key': 'grandparent_rating_key',
+                'season_number': 'parent_media_index', 'episode_number': 'media_index'},
+}
+MATURATION_FIELDS = ('title', 'summary', 'year', 'thumb_path', 'parent_thumb_path',
+                     'grandparent_thumb_path')
+EPISODE_MATURATION_FIELDS = ('duration', 'episode_title', 'episode_summary')
 
 
 class MetadataError(ValueError):
@@ -109,6 +118,18 @@ def identity(kind, guid):
     except (IdentityError, TypeError) as exc: raise MetadataError('unresolved_identity') from exc
 
 
+def guid_state(kind, key, guid):
+    if guid is None or isinstance(guid, str) and not guid.strip():
+        return 'missing'
+    if guid == f'local://{key}':
+        return 'provisional'
+    try:
+        identity(kind, guid)
+    except MetadataError:
+        return 'invalid'
+    return 'canonical'
+
+
 def _collection(raw, name):
     # Tautulli's optional descriptive collections can be omitted/unavailable.
     # Preserve that limitation instead of silently claiming an observed empty set.
@@ -131,13 +152,11 @@ def normalize_metadata(requested_key, raw, *, show=None):
     if raw.get('title') is None or isinstance(raw.get('title'), str) and not raw['title'].strip():
         missing.append(('missing_title','title'))
     elif not isinstance(raw.get('title'), str): raise MetadataError('missing_title')
-    try:
-        identity(kind, raw.get('guid'))
-    except MetadataError:
-        guid = raw.get('guid')
-        if guid is None or isinstance(guid, str) and (not guid.strip() or guid == f'local://{key}'):
-            missing.append(('unresolved_identity','guid'))
-        else: raise
+    state = guid_state(kind, key, raw.get('guid'))
+    if state == 'invalid':
+        raise MetadataError('unresolved_identity')
+    if state != 'canonical':
+        missing.append(('unresolved_identity','guid'))
     def required_number(field):
         if raw.get(field) in (None, ''):
             missing.append(('missing_integer',field)); return None
@@ -286,14 +305,20 @@ def ingestion_status(cur, rating_key):
     return {'status':status,'accepted':bool(row['accepted'] and present),'last_change':row['last_change']}
 
 
-def _check_parents(cur, item):
+def _check_parents(cur, item, *, lock=True, lineage=None, previewed_parent_guids=None):
     kind = item['media_type']
     if kind not in ('season','episode'): return
     parent_key=integer(item.get('parent_rating_key'), required=True)
     show_key=integer(item.get('show_rating_key'), required=True)
-    cur.execute('SELECT rating_key,media_type,plex_guid,parent_rating_key,show_rating_key FROM public.library WHERE rating_key=ANY(%s) ORDER BY rating_key FOR SHARE',
-                ([parent_key, show_key],))
+    cur.execute('''SELECT rating_key,media_type,plex_guid,parent_rating_key,show_rating_key,season_number
+        FROM public.library WHERE rating_key=ANY(%s) ORDER BY rating_key''' + (' FOR SHARE' if lock else ''),
+        ([parent_key, show_key],))
     parents = {x['rating_key']: x for x in (row_dict(cur, r) for r in cur.fetchall())}
+    if previewed_parent_guids:
+        for key, parent in parents.items():
+            preview = previewed_parent_guids.get(key)
+            if preview and parent['plex_guid'] == preview[0]:
+                parent['plex_guid'] = preview[1]
     parent, show = parents.get(parent_key), parents.get(show_key)
     if not parent or not show or show['media_type'] != 'show' or parent['media_type'] != ('season' if kind == 'episode' else 'show'):
         raise MetadataError('unaccepted_parent')
@@ -302,6 +327,19 @@ def _check_parents(cur, item):
         raise MetadataError('wrong_series_parent')
     expected = item.get('_ingestion_evidence', {}).get('show_guid')
     if expected and expected != show['plex_guid']: raise Conflict('series_changed')
+    if lineage is None:
+        return
+    if lineage.get('show_guid') != show['plex_guid']:
+        raise Conflict('series_changed')
+    if kind == 'episode':
+        if parent['parent_rating_key'] != show_key or parent['season_number'] != item['season_number']:
+            raise Conflict('season_lineage_mismatch')
+        parent_guid = parent['plex_guid']
+        if guid_state('season', parent_key, parent_guid) in ('missing', 'provisional'):
+            raise IncompleteMetadata('unresolved_season_identity', rating_key=parent_key, field='parent')
+        identity('season', parent_guid)
+        if lineage.get('season_guid') != parent_guid:
+            raise Conflict('season_changed')
 
 
 def _event(cur, key, operation_id, operation, outcome, *, operator, reason,
@@ -417,10 +455,11 @@ def record_deferral(cur, key, operation_id, exc):
     return 'deferred'
 
 
-def make_plan(cur, key, *, fields=None, relationships=None, operator, reason, mode='correct', operation_id=None):
+def make_plan(cur, key, *, fields=None, relationships=None, operator, reason, mode='correct',
+              operation_id=None, evidence=None, before=None, previewed_parent_guids=None):
     if not operator.strip() or not reason.strip() or mode not in ('complete','correct'):
         raise MetadataError('correction_identity_and_reason_required')
-    before = snapshot(cur, key)
+    before = snapshot(cur, key) if before is None else before
     if before is None: raise MetadataError('title_not_found')
     fields, relationships = fields or {}, relationships or {}
     if set(fields) - set(FIELDS) or set(relationships) - set(RELATIONS):
@@ -430,9 +469,9 @@ def make_plan(cur, key, *, fields=None, relationships=None, operator, reason, mo
                 expected_identity={x: before.get(x) for x in ('rating_key','media_type','plex_guid','parent_rating_key','show_rating_key')},
                 fields=fields, relationships=relationships,
                 preview_before=json_value({x:before.get(x) for x in (*fields,*relationships)}))
-    _validate_plan(plan, before)
-    if ingestion_status(cur,key)['accepted']:
-        validate_core({**before,**fields})
+    if evidence:
+        plan['evidence'] = evidence
+    _validate_existing_plan(cur, plan, before, previewed_parent_guids=previewed_parent_guids)
     return plan
 
 
@@ -445,8 +484,16 @@ def _validate_plan(plan, before):
     fields, relationships = plan['fields'], plan['relationships']
     if not isinstance(fields, dict) or not isinstance(relationships, dict) or set(fields)-set(FIELDS) or set(relationships)-set(RELATIONS):
         raise MetadataError('unauthorized_field')
+    evidence = plan.get('evidence', {})
+    if not isinstance(evidence, dict):
+        raise MetadataError('invalid_plan_evidence')
+    guid_evidence = {'guid_lineage', 'inverse_guid_event_id'} & evidence.keys()
+    if len(guid_evidence) > 1 or (guid_evidence and 'plex_guid' not in fields):
+        raise MetadataError('invalid_plan_evidence')
     for field, value in fields.items():
-        if plan['mode'] == 'complete' and before.get(field) not in (None, '') and before[field] != value:
+        missing = before.get(field) in (None, '') or (
+            field == 'plex_guid' and guid_state(before['media_type'], before['rating_key'], before[field]) == 'missing')
+        if plan['mode'] == 'complete' and not missing and before[field] != value:
             raise Conflict('completion_would_overwrite')
         if field in ('year','duration','season_number','episode_number','parent_rating_key','show_rating_key'):
             integer(value)
@@ -457,13 +504,16 @@ def _validate_plan(plan, before):
         elif field not in ('rating','added_at') and value is not None and not isinstance(value, str):
             raise MetadataError('invalid_field_type')
     after = {**before, **fields}
+    restoring_provisional = ('plex_guid' in fields and
+                             guid_state(after['media_type'], before['rating_key'], after['plex_guid']) == 'provisional')
     if set(fields) & {'plex_guid','media_type'}:
-        if after['plex_guid'] or 'media_type' in fields:
+        if not restoring_provisional and (after['plex_guid'] or 'media_type' in fields):
             identity(after['media_type'], after['plex_guid'])
-    if 'duration' in fields and after['media_type'] in ('movie','episode') and (after['duration'] is None or int(after['duration']) <= 0):
-        raise MetadataError('missing_runtime')
-    if 'title' in fields and (not isinstance(after['title'], str) or not after['title'].strip()):
-        raise MetadataError('missing_title')
+    if not restoring_provisional:
+        if 'duration' in fields and after['media_type'] in ('movie','episode') and (after['duration'] is None or int(after['duration']) <= 0):
+            raise MetadataError('missing_runtime')
+        if 'title' in fields and (not isinstance(after['title'], str) or not after['title'].strip()):
+            raise MetadataError('missing_title')
     for name, spec in relationships.items():
         if not isinstance(spec,dict) or set(spec) != {'action','values'}:
             raise MetadataError('invalid_relationship_operation')
@@ -495,7 +545,15 @@ def _validate_plan(plan, before):
                     raise MetadataError('invalid_order')
 
 
-def validate_preview(cur, plan, *, before=None):
+def _validate_existing_plan(cur, plan, before, *, lock_parents=False, previewed_parent_guids=None):
+    _validate_plan(plan, before)
+    if 'plex_guid' in plan['fields']:
+        _validate_guid_edit(cur, plan, before, lock_parents=lock_parents, previewed_parent_guids=previewed_parent_guids)
+    if ingestion_status(cur, before['rating_key'])['accepted']:
+        validate_core({**before, **plan['fields']})
+
+
+def validate_preview(cur, plan, *, before=None, lock_parents=False):
     key=integer(plan['rating_key'],required=True)
     before=snapshot(cur,key) if before is None else before
     if before is None or fingerprint(before) != plan['before_hash']:
@@ -504,9 +562,7 @@ def validate_preview(cur, plan, *, before=None):
         raise Conflict('identity_changed')
     if plan.get('preview_before') != json_value({x:before.get(x) for x in (*plan['fields'],*plan['relationships'])}):
         raise Conflict('preview_values_changed')
-    _validate_plan(plan, before)
-    if ingestion_status(cur,key)['accepted']:
-        validate_core({**before,**plan['fields']})
+    _validate_existing_plan(cur, plan, before, lock_parents=lock_parents)
     return before
 
 
@@ -514,9 +570,14 @@ def apply_plan(cur, plan):
     require_schema(cur); writer_lock(cur)
     key = integer(plan['rating_key'], required=True)
     if _replay(cur, key, plan): return 'replayed'
-    before = validate_preview(cur,plan,before=snapshot(cur,key,lock=True))
+    maturing = 'guid_lineage' in plan.get('evidence', {})
+    if maturing:
+        # Take the UPDATE's table lock before reading the retained anchor.
+        # Predictive publication locks the source before updating embeddings.
+        cur.execute('LOCK TABLE public.library IN ROW EXCLUSIVE MODE')
+    before = validate_preview(cur, plan, before=snapshot(cur,key,lock=True), lock_parents=True)
     fields=plan['fields']
-    if set(fields) & {'parent_rating_key','show_rating_key','media_type','plex_guid'}:
+    if not maturing and set(fields) & {'parent_rating_key','show_rating_key','media_type','plex_guid'}:
         _check_parents(cur, {**before, **fields})
     if fields:
         cur.execute(sql.SQL('UPDATE public.library SET {} WHERE rating_key=%s').format(sql.SQL(',').join(
@@ -540,30 +601,142 @@ def apply_plan(cur, plan):
     return 'applied'
 
 
-def guid_plan(cur, key, raw, *, operator='ingestion'):
-    before = snapshot(cur, key)
-    if before is None: raise MetadataError('title_not_found')
-    if not isinstance(raw, dict) or integer(raw.get('rating_key'), required=True) != key or raw.get('media_type') != before['media_type']:
+def _check_guid_source(raw, key, kind):
+    if not isinstance(raw, dict) or integer(raw.get('rating_key'), required=True) != key or raw.get('media_type') != kind:
         raise Conflict('guid_identity_mismatch')
-    identity(before['media_type'], raw.get('guid'))
-    if raw.get('title') != before['title'] or (before.get('year') and integer(raw.get('year')) != before['year']):
-        raise Conflict('ambiguous_key_reuse')
-    for source, field in [('parent_rating_key','parent_rating_key'),('grandparent_rating_key','show_rating_key')]:
-        if before['media_type'] in ('season','episode') and (source != 'grandparent_rating_key' or before['media_type']=='episode'):
-            if integer(raw.get(source)) != before.get(field): raise Conflict('guid_parent_mismatch')
-    if before.get('plex_guid'):
-        if before['plex_guid'] != raw['guid']: raise Conflict('existing_guid_conflict')
-        return None
+
+
+def _check_retained_guid(cur, key, allowed):
     # Use an existing retained identity anchor if available; never read vectors
     # or change the independently owned predictive source/provenance.
     cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_embeddings' AND column_name='provenance') AS available")
     if row_dict(cur,cur.fetchone())['available']:
         cur.execute("SELECT provenance->'source'->>'plex_guid' AS guid FROM public.media_embeddings WHERE rating_key=%s", (key,))
         anchor=row_dict(cur,cur.fetchone())
-        if anchor and anchor['guid'] and anchor['guid'] != raw['guid']:
+        if anchor and anchor['guid'] and anchor['guid'] not in allowed:
             raise Conflict('retained_identity_conflict')
+
+
+def _applied_event(cur, event_id):
+    cur.execute("SELECT * FROM public.metadata_ingestion_events WHERE event_id=%s AND outcome='applied'", (event_id,))
+    return row_dict(cur, cur.fetchone())
+
+
+def _validate_guid_edit(cur, plan, before, *, lock_parents, previewed_parent_guids):
+    key, kind = before['rating_key'], before['media_type']
+    fields, evidence = plan['fields'], plan.get('evidence', {})
+    guid = fields['plex_guid']
+    if guid_state(kind, key, guid) == 'provisional':
+        event_id = evidence.get('inverse_guid_event_id')
+        event = _applied_event(cur, event_id) if type(event_id) is int and event_id > 0 else None
+        if (not event or event['rating_key'] != key or event['operation'] != 'correct'
+                or not event['evidence'].get('guid_lineage') or event['after_hash'] != plan['before_hash']
+                or event['changes']['before'] != fields or plan['relationships'] or plan['mode'] != 'correct'
+                or event['before_hash'] != fingerprint({**before, **fields})
+                or guid_state(kind, key, before['plex_guid']) != 'canonical'):
+            raise Conflict('provisional_guid_requires_maturation_inverse')
+        return
+
+    lineage = evidence.get('guid_lineage')
+    if 'inverse_guid_event_id' in evidence:
+        raise Conflict('invalid_maturation_inverse')
+    if guid_state(kind, key, before['plex_guid']) != 'provisional':
+        if 'guid_lineage' in evidence:
+            raise Conflict('expected_provisional_guid')
+        return
+    allowed = {'plex_guid', *MATURATION_FIELDS}
+    if kind == 'episode':
+        allowed.update(EPISODE_MATURATION_FIELDS)
+    if (kind not in TV_LINEAGE or not isinstance(guid, str) or not guid.startswith(f'plex://{kind}/')
+            or not isinstance(lineage, dict) or lineage.get('plex_guid') != guid
+            or plan['mode'] != 'correct' or plan['relationships'] or set(fields) - allowed):
+        raise Conflict('provisional_guid_requires_verified_lineage')
+    for field in TV_LINEAGE[kind]:
+        if type(lineage.get(field)) is not int or lineage[field] != before[field]:
+            raise Conflict('guid_lineage_mismatch')
+    validate_core({**before, **fields})
+    _check_parents(cur, before, lock=lock_parents, lineage=lineage, previewed_parent_guids=previewed_parent_guids)
+    _check_retained_guid(cur, key, (before['plex_guid'], guid))
+
+
+def _maturation_plan(cur, before, raw, fetch_parent, *, operator, previewed_parent_guids):
+    key, kind = before['rating_key'], before['media_type']
+    state = guid_state(kind, key, raw.get('guid'))
+    if state == 'invalid':
+        raise MetadataError('unresolved_identity')
+    if kind not in TV_LINEAGE:
+        return None
+    coordinates = {field: integer(raw.get(source)) for field, source in TV_LINEAGE[kind].items()}
+    if any(value is not None and value != before[field] for field, value in coordinates.items()):
+        raise Conflict('guid_lineage_mismatch')
+    if state in ('missing', 'provisional'):
+        return None
+    if not raw['guid'].startswith(f'plex://{kind}/') or fetch_parent is None:
+        raise Conflict('provisional_guid_requires_verified_lineage')
+
+    # Only descriptive values can fall back to the stored record. Source
+    # coordinates must be supplied and are checked against the locked row.
+    payload = dict(raw)
+    title = raw.get('title')
+    has_title = isinstance(title, str) and bool(title.strip())
+    if title is None or isinstance(title, str) and not has_title:
+        payload['title'] = before['title']
+    if kind == 'episode' and integer(raw.get('duration')) in (None, 0):
+        payload['duration'] = before['duration']
+    item = normalize_metadata(key, payload)
+    validate_candidate(item)
+
+    show_key = item['show_rating_key']
+    show = fetch_parent(show_key)
+    _check_guid_source(show, show_key, 'show')
+    identity('show', show.get('guid'))
+    lineage = dict(coordinates, plex_guid=item['plex_guid'], show_guid=show['guid'])
+    if kind == 'episode':
+        parent_key = item['parent_rating_key']
+        season = fetch_parent(parent_key)
+        _check_guid_source(season, parent_key, 'season')
+        if (integer(season.get('parent_rating_key'), required=True) != show_key
+                or integer(season.get('media_index'), required=True) != item['season_number']):
+            raise Conflict('season_lineage_mismatch')
+        lineage['season_guid'] = season.get('guid')
+        if guid_state('season', parent_key, lineage['season_guid']) == 'invalid':
+            raise MetadataError('unresolved_season_identity')
+
+    descriptive = {field: item[field] for field in MATURATION_FIELDS}
+    if kind == 'episode':
+        descriptive.update(duration=item['duration'], episode_title=title if has_title else None,
+                           episode_summary=item['summary'])
+    if (descriptive['year'] or 0) <= 0:
+        descriptive.pop('year')
+    fields = {field: value for field, value in descriptive.items()
+              if value and (not isinstance(value, str) or value.strip()) and value != before[field]}
+    fields['plex_guid'] = item['plex_guid']
+    return make_plan(cur, key, fields=fields, operator=operator, reason='provisional_guid_maturation',
+                     evidence={'guid_lineage': lineage, 'observed_at': item['_ingestion_evidence']['observed_at']},
+                     before=before, previewed_parent_guids=previewed_parent_guids)
+
+
+def guid_plan(cur, key, raw, *, operator='ingestion', fetch_parent=None, previewed_parent_guids=None):
+    before = snapshot(cur, key)
+    if before is None: raise MetadataError('title_not_found')
+    kind = before['media_type']
+    _check_guid_source(raw, key, kind)
+    state = guid_state(kind, key, before['plex_guid'])
+    if state == 'provisional':
+        return _maturation_plan(cur, before, raw, fetch_parent, operator=operator, previewed_parent_guids=previewed_parent_guids)
+
+    identity(kind, raw.get('guid'))
+    if raw.get('title') != before['title'] or (before.get('year') and integer(raw.get('year')) != before['year']):
+        raise Conflict('ambiguous_key_reuse')
+    for source, field in [('parent_rating_key','parent_rating_key'),('grandparent_rating_key','show_rating_key')]:
+        if kind in ('season','episode') and (source != 'grandparent_rating_key' or kind == 'episode'):
+            if integer(raw.get(source)) != before.get(field): raise Conflict('guid_parent_mismatch')
+    if state != 'missing':
+        if before['plex_guid'] != raw['guid']: raise Conflict('existing_guid_conflict')
+        return None
+    _check_retained_guid(cur, key, (raw['guid'],))
     return make_plan(cur, key, fields={'plex_guid':raw['guid']}, operator=operator,
-                     reason='missing_guid', mode='complete')
+                     reason='missing_guid', mode='complete', before=before)
 
 
 def cast_order_plan(cur, key, raw, *, operator, reason, reorder=False):
@@ -588,8 +761,7 @@ def cast_order_plan(cur, key, raw, *, operator, reason, reorder=False):
 def inverse_plan(cur, event_id, *, operator, reason):
     """Prepare, never apply, a scoped reversal of an existing-title edit."""
     require_schema(cur)
-    cur.execute("SELECT * FROM public.metadata_ingestion_events WHERE event_id=%s AND outcome='applied'", (event_id,))
-    event=row_dict(cur,cur.fetchone())
+    event = _applied_event(cur, event_id)
     if event is None or event['operation']=='ingest':
         raise MetadataError('only_existing_title_changes_are_reversible')
     current=snapshot(cur,event['rating_key'])
@@ -604,6 +776,6 @@ def inverse_plan(cur, event_id, *, operator, reason):
         else:
             values=[{k:x[k] for k in ('name','cast_order') if k in x} for x in old]
             relations[name]={'action':'replace','values':values}
-    plan=make_plan(cur,event['rating_key'],fields=fields,relationships=relations,
-                   operator=operator,reason=reason,mode='correct')
-    return plan
+    evidence = {'inverse_guid_event_id': event['event_id']} if event['evidence'].get('guid_lineage') else None
+    return make_plan(cur,event['rating_key'],fields=fields,relationships=relations,
+                     operator=operator,reason=reason,mode='correct',evidence=evidence,before=current)

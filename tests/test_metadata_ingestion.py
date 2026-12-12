@@ -244,6 +244,229 @@ def test_guid_identity_mismatch(db,raw_change):
         with db.cursor() as q:m.guid_plan(q,1,value)
 
 
+@pytest.fixture
+def provisional_tv(db):
+    # Child keys sort before the season. These rows predate initial-acceptance receipts.
+    show, season = 80, 30
+    rows = {show: raw(show, 'show'), season: raw(season, 'season', parent_rating_key=show, media_index=3)}
+    for key, number in [(3, 1), (4, 2), (5, 3), (6, 4)]:
+        rows[key] = raw(key, 'episode', parent_rating_key=season, grandparent_rating_key=show,
+                        parent_media_index=3, media_index=number)
+    for key, value in rows.items():
+        accepted(db, m.normalize_metadata(key, value))
+    with db.cursor() as q:
+        q.execute("""UPDATE library SET plex_guid='local://' || rating_key WHERE media_type IN ('season','episode');
+            UPDATE library SET title='Episode ' || episode_number, episode_title='Episode ' || episode_number
+            WHERE media_type='episode';
+            UPDATE library SET duration=123 WHERE media_type='season';
+            UPDATE library SET plex_guid='local://999' WHERE rating_key=6;
+            DELETE FROM metadata_ingestion_events;
+            CREATE TABLE media_embeddings(rating_key integer PRIMARY KEY, provenance jsonb);
+            INSERT INTO media_embeddings SELECT rating_key,jsonb_build_object('source',jsonb_build_object('plex_guid',plex_guid))
+            FROM library;""")
+    db.commit()
+    rows[season].update(duration=456, summary='Canonical season summary')
+    rows[3].update(title='Official episode title', summary='Canonical episode summary', thumb='/thumb/new')
+    rows[4].update(title=None, summary=' ', year=None, duration=None, actors=['New name'])
+    rows[5].update(guid='local://5')
+    return rows
+
+
+def test_incremental_maturation_previews_then_commits_in_parent_order(db, provisional_tv, capsys):
+    rows = provisional_tv
+    a = adapter(db)
+    a.get_library_media_info = lambda section_id: [rows[80]] if section_id == 2 else []
+    a.get_children_metadata = lambda key: [rows[30]] if int(key) == 80 else [rows[k] for k in (3, 4, 5, 6)]
+    requests = []
+
+    def fetch(command, params):
+        assert command == 'get_metadata'
+        key = params['rating_key']
+        requests.append(key)
+        return rows[key]
+
+    a.fetch_tautulli_data = fetch
+    before = {key: snap(db, key) for key in rows}
+    sequence = scalar(db, 'SELECT last_value FROM metadata_ingestion_events_event_id_seq')
+    preview = c.run(a, mode='incremental', dry_run=True)
+    assert preview['guid_completion'] == dict(applied=0, unchanged=0, previewed=3, deferred=1, failed=0)
+    assert preview['status'] == 'completed_with_deferrals' and preview['ok']
+    assert requests == [30, 80, 3, 4, 5]
+    assert {key: snap(db, key) for key in rows} == before
+    assert scalar(db, 'SELECT last_value FROM metadata_ingestion_events_event_id_seq') == sequence
+    assert scalar(db, 'SELECT count(*) FROM metadata_ingestion_events') == 0
+    assert scalar(db, 'SELECT count(*) FROM operational_probe') == 0
+    previews = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{')]
+    assert [entry['rating_key'] for entry in previews if entry['status'] == 'would_apply'] == [30, 3, 4]
+
+    requests.clear()
+    applied = c.run(a, mode='incremental')
+    assert applied['ok'] and applied['guid_completion']['applied'] == 3
+    assert applied['guid_completion']['deferred'] == 1
+    assert requests == [30, 80, 3, 4, 5]
+    assert scalar(db, 'SELECT array_agg(rating_key ORDER BY event_id) FROM metadata_ingestion_events') == [30, 3, 4]
+    assert snap(db, 30) == {**before[30], 'plex_guid': rows[30]['guid'], 'summary': rows[30]['summary']}
+    assert snap(db, 3) == {**before[3], 'plex_guid': rows[3]['guid'], 'title': rows[3]['title'],
+                           'episode_title': rows[3]['title'], 'summary': rows[3]['summary'],
+                           'episode_summary': rows[3]['summary'], 'thumb_path': rows[3]['thumb']}
+    assert snap(db, 4) == {**before[4], 'plex_guid': rows[4]['guid']}
+    assert snap(db, 5) == before[5] and snap(db, 6) == before[6]
+    assert scalar(db, "SELECT provenance->'source'->>'plex_guid' FROM media_embeddings WHERE rating_key=3") == 'local://3'
+    changes = scalar(db, 'SELECT changes FROM metadata_ingestion_events WHERE rating_key=3')
+    assert changes['before']['plex_guid'] == 'local://3' and changes['after']['title'] == rows[3]['title']
+
+    requests.clear()
+    assert c.run(a, mode='incremental')['guid_completion']['applied'] == 0
+    assert requests == [5]
+    assert scalar(db, 'SELECT count(*) FROM metadata_ingestion_events') == 3
+
+
+def test_dry_run_projects_missing_show_completion_before_season_maturation(db, provisional_tv):
+    with db.cursor() as q:
+        q.execute('UPDATE library SET plex_guid=NULL WHERE rating_key=80')
+    db.commit()
+    db.set_session(readonly=True)
+    a = SimpleNamespace(fetch_tautulli_data=lambda command, params: provisional_tv[params['rating_key']])
+    result = c.repair_guids(a, db, dry_run=True)
+    assert result == dict(applied=0, unchanged=0, previewed=4, deferred=1, failed=0)
+    assert snap(db, 80)['plex_guid'] is None and snap(db, 30)['plex_guid'] == 'local://30'
+    assert scalar(db, 'SELECT count(*) FROM metadata_ingestion_events') == 0
+
+
+@pytest.mark.parametrize('key, change, error', [
+    (80, {'guid': 'plex://show/other'}, 'series_changed'),
+    (30, {'media_index': 4}, 'season_lineage_mismatch'),
+    (30, {'parent_rating_key': 99}, 'season_lineage_mismatch'),
+    (30, {'guid': 'plex://season/different'}, 'season_changed'),
+    (3, {'media_index': 2}, 'guid_lineage_mismatch'),
+    (3, {'parent_media_index': 4}, 'guid_lineage_mismatch'),
+    (3, {'parent_rating_key': 33}, 'guid_lineage_mismatch'),
+    (3, {'grandparent_rating_key': 83}, 'guid_lineage_mismatch'),
+    (3, {'guid': 'local://4'}, 'unresolved_identity'),
+    (3, {'guid': 'plex://season/wrong-kind'}, 'unresolved_identity'),
+    (3, {'rating_key': 5}, 'guid_identity_mismatch'),
+    (3, {'media_type': 'movie'}, 'guid_identity_mismatch'),
+    (3, {'guid': 'local://3', 'media_index': 2}, 'guid_lineage_mismatch'),
+])
+def test_provisional_maturation_rejects_conflicting_evidence(db, provisional_tv, key, change, error):
+    rows = provisional_tv
+    with db.cursor() as q:
+        m.apply_plan(q, m.guid_plan(q, 30, rows[30], fetch_parent=rows.get))
+    db.commit()
+    rows[key].update(change)
+    with pytest.raises(m.MetadataError, match=error), db.cursor() as q:
+        m.guid_plan(q, 3, rows[3], fetch_parent=rows.get)
+    assert snap(db, 3)['plex_guid'] == 'local://3'
+
+
+def test_guid_anchor_and_parent_revalidated_at_apply(db, provisional_tv):
+    rows = provisional_tv
+    with db.cursor() as q:
+        plan = m.guid_plan(q, 30, rows[30], fetch_parent=rows.get)
+        q.execute("UPDATE library SET plex_guid='plex://show/reused' WHERE rating_key=80")
+        with pytest.raises(m.Conflict, match='series_changed'):
+            m.apply_plan(q, plan)
+    db.rollback()
+    with db.cursor() as q:
+        q.execute("""UPDATE media_embeddings SET provenance='{"source":{"plex_guid":"plex://season/conflict"}}'
+            WHERE rating_key=30""")
+        with pytest.raises(m.Conflict, match='retained_identity_conflict'):
+            m.apply_plan(q, plan)
+        with pytest.raises(m.Conflict, match='retained_identity_conflict'):
+            m.guid_plan(q, 30, rows[30], fetch_parent=rows.get)
+    db.rollback()
+    assert snap(db, 30)['plex_guid'] == 'local://30'
+    assert scalar(db, 'SELECT count(*) FROM metadata_ingestion_events') == 0
+
+
+def test_provisional_maturation_reversal_requires_exact_applied_receipt(db, provisional_tv, monkeypatch):
+    rows = provisional_tv
+    before = snap(db, 30)
+    with db.cursor() as q:
+        with pytest.raises(m.Conflict, match='verified_lineage'):
+            m.make_plan(q, 30, fields={'plex_guid': rows[30]['guid']}, operator='test', reason='Unverified')
+        plan = m.guid_plan(q, 30, rows[30], fetch_parent=rows.get)
+    db.rollback()
+    with monkeypatch.context() as patch:
+        def fail_receipt(*args, **kwargs):
+            raise RuntimeError('receipt failure')
+
+        patch.setattr(m, '_event', fail_receipt)
+        with pytest.raises(RuntimeError, match='receipt failure'), db.cursor() as q:
+            m.apply_plan(q, plan)
+        db.rollback()
+    assert snap(db, 30) == before
+    with db.cursor() as q:
+        assert m.apply_plan(q, plan) == 'applied'
+    db.commit()
+    event_id = scalar(db, 'SELECT event_id FROM metadata_ingestion_events')
+    with db.cursor() as q:
+        assert m.apply_plan(q, plan) == 'replayed'
+        assert m.guid_plan(q, 30, rows[30], fetch_parent=rows.get) is None
+        with pytest.raises(m.Conflict, match='existing_guid_conflict'):
+            m.guid_plan(q, 30, {**rows[30], 'guid': 'plex://season/other'})
+        with pytest.raises(m.Conflict, match='requires_maturation_inverse'):
+            m.make_plan(q, 30, fields={'plex_guid': 'local://30'}, operator='test', reason='Unverified')
+        ordinary = m.make_plan(q, 30, fields={'plex_guid': rows[30]['guid']}, operator='test', reason='Same identity')
+        ordinary['evidence'] = {'guid_lineage': None}
+        with pytest.raises(m.Conflict, match='expected_provisional_guid'):
+            m.apply_plan(q, ordinary)
+        inverse = m.inverse_plan(q, event_id, operator='test', reason='Reviewed reversal')
+        wrong = deepcopy(inverse)
+        wrong['fields']['summary'] = 'Unrelated revision'
+        with pytest.raises(m.Conflict, match='requires_maturation_inverse'):
+            m.apply_plan(q, wrong)
+        wrong = deepcopy(inverse)
+        wrong['evidence']['guid_lineage'] = plan['evidence']['guid_lineage']
+        with pytest.raises(m.MetadataError, match='invalid_plan_evidence'):
+            m.apply_plan(q, wrong)
+        assert m.apply_plan(q, inverse) == 'applied'
+    db.commit()
+    assert snap(db, 30) == before
+    assert scalar(db, 'SELECT count(*) FROM metadata_ingestion_events') == 2
+
+
+def test_on_demand_maturation_waits_for_parent(db, provisional_tv, monkeypatch):
+    from api.services import library_service
+
+    rows = provisional_tv
+    monkeypatch.setattr(library_service, 'fetch_tautulli_metadata', rows.get)
+    with db.cursor() as q:
+        assert library_service.ensure_library_guid(q, 3)['plex_guid'] == 'local://3'
+        assert library_service.ensure_library_guid(q, 30)['plex_guid'] == rows[30]['guid']
+        assert library_service.ensure_library_guid(q, 3)['plex_guid'] == rows[3]['guid']
+        assert library_service.ensure_library_guid(q, 5)['plex_guid'] == 'local://5'
+        assert library_service.ensure_library_guid(q, 6)['plex_guid'] == 'local://999'
+    db.rollback()
+    assert scalar(db, 'SELECT count(*) FROM metadata_ingestion_events') == 0
+
+
+@pytest.mark.parametrize('guid', [None, '', ' \t', '\u00a0'])
+def test_missing_guid_completion_keeps_existing_behavior(db, guid):
+    accepted(db)
+    with db.cursor() as q:
+        q.execute('UPDATE library SET plex_guid=%s', (guid,))
+    db.commit()
+    a = SimpleNamespace(fetch_tautulli_data=lambda command, params: raw())
+    assert c.repair_guids(a, db)['applied'] == 1
+    assert snap(db)['plex_guid'] == raw()['guid']
+
+
+def test_guid_repair_ignores_other_populated_identities(db):
+    for key in (1, 2, 3):
+        accepted(db, item(key))
+    with db.cursor() as q:
+        q.execute("""UPDATE library SET plex_guid='local://1' WHERE rating_key=1;
+            UPDATE library SET plex_guid='not-a-guid' WHERE rating_key=2""")
+    db.commit()
+
+    def unexpected(*args):
+        pytest.fail('Only missing GUIDs and exact TV placeholders may request source metadata')
+
+    assert c.repair_guids(SimpleNamespace(fetch_tautulli_data=unexpected), db)['applied'] == 0
+    assert [snap(db, key)['plex_guid'] for key in (1, 2, 3)] == ['local://1', 'not-a-guid', raw(3)['guid']]
+
+
 def test_cast_order_repair_never_changes_membership_or_known_orders(db):
     accepted(db)
     with db.cursor() as q:q.execute('UPDATE media_actors SET cast_order=CASE WHEN actor_id=(SELECT id FROM actors WHERE name=\'Alice\') THEN NULL ELSE 5 END')

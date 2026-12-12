@@ -1,10 +1,10 @@
 # Normalized metadata acceptance
 
 Existing library metadata is a stable internal snapshot. Ordinary collection
-discovers absent titles and accepts them once; changed upstream metadata is not
-an update instruction. This contract does not change predictive metadata
-revision handling, canonical recovery, stored-source fallback, embeddings,
-training, scoring, publication, or Seerr discovery.
+discovers absent titles and accepts them once. Incremental GUID repair also
+handles missing GUIDs and verified provisional TV identities as scoped edits.
+Predictive source validation, cache reuse, eligibility and publication remain
+owned by the predictor.
 
 ## Acceptance and evidence
 
@@ -44,10 +44,10 @@ truncated/count-mismatched responses fail coverage. Larger child lists must not
 be treated as 50-row pages or truncated to that size. A malformed real child
 reports its endpoint, parent key, row index and field without logging payloads.
 
-Only validated candidates are cached, with a bounded 128-title cache. No vectors
-or full provenance histories are loaded by this path. Receipt growth follows
-new acceptances, failed attempts and real corrections; ordinary skips create no
-events. Measure actual storage/concurrency before changing these limits.
+Initial ingestion uses a bounded cache of up to 128 validated candidates. GUID
+repair shares source parent responses for the duration of its pass. Both paths
+use metadata fields and identity anchors without loading vectors. Ordinary
+skips create no receipts.
 
 ## Incomplete new titles
 
@@ -178,11 +178,25 @@ to reviewed reorder. The importer `backfill_cast_order` alias requires explicit
 keys/operator/reason, previews by default, and applies only with `--apply --plan`
 using those exact reviewed values; apply never refetches or rebuilds a new plan.
 
-Missing-GUID repair is shared by incremental collection and feedback. It checks
-returned identity/parents/title/year and any retained canonical GUID anchor,
-then uses a conditional missing-field completion. Existing GUID conflicts defer;
-no unrelated metadata changes. Feedback owns its transaction; savepoint rollback
-of an optional repair does not roll back the feedback action.
+GUID repair is shared by incremental collection and feedback. Missing GUIDs
+use the existing key, type, title, year, parent and retained-GUID checks.
+Provisional TV candidates must have the exact `local://<rating_key>` placeholder.
+Incremental collection uses its existing discovery results to scope those
+candidates, processes seasons before episodes, and shares detailed parent
+responses across siblings. Confirmation requires a typed Plex GUID, matching
+TV coordinates, and current show and season identities that agree with the
+library. An episode can receive its official title even if its prior title was
+generic. Missing descriptive values preserve stored data, including the stored
+season runtime. A retained GUID must match the original placeholder or the
+verified new GUID.
+
+The existing correction receipt records lineage and the changed fields. A
+parent's previewed identity can be used for a child's read-only preview.
+Application rechecks the stored row, parents and retained anchor under the
+existing writer transaction. Still-provisional titles and episodes waiting for
+a provisional parent are reported as `guid_completion.deferred`. Conflicting
+lineage, malformed identities and conflicting retained GUIDs are failures. In
+feedback, an optional repair uses a savepoint in the caller's transaction.
 
 Explicit operator application takes the existing predictor writer lock
 nonblockingly and defers if the predictor is active. Normal collection never
@@ -190,10 +204,10 @@ tries to acquire that parent-owned lock again.
 
 ## Existing data, corrections and recovery
 
-Do not infer defects from NULL optional fields, non-null GUIDs, or differences
-from a newer predictive snapshot. Existing rows remain untouched/unassessed.
-Confirmed defects require scoped evidence and a reviewed preview before any
-production mutation. `inverse --event-id ... --operator ... --reason ... --output ...`
+Treat NULL optional fields, populated GUIDs and differences from a newer
+predictive snapshot as insufficient evidence for a correction. Confirmed
+defects require scoped evidence and a reviewed preview before production
+mutation. `inverse --event-id ... --operator ... --reason ... --output ...`
 prepares a separate reversal preview and refuses intervening changes. It cannot
 delete an initially accepted title. Reversal is an explicit inverse plan with a fresh expected
 state; preserve the original receipt. Keep the old `.bk` importer unchanged as
@@ -214,6 +228,130 @@ retain accepted metadata and receipts. Prefer a verified safe writer build; do
 not restore broad-upsert behavior as an automatic rollback. If no safe writer is
 available, stop normalized writes/keep preview available and preserve published
 recommendations. No destructive schema rollback or blanket reimport is needed.
+
+## Acorn qualification for the Season 3 repair
+
+After separate production approval, use the checkout used by
+`plexintel-backend.service` on Acorn. Use the configured production environment
+and the existing predictor artifact directory. Record the current revision and
+verify the incumbent publication. Reserve a window without a competing manual
+or scheduled workload. The metadata audit ledger is already installed on Birch.
+
+```bash
+cd "$(systemctl show plexintel-backend.service -p WorkingDirectory --value)"
+git status --short
+prior_revision=$(git rev-parse HEAD)
+printf '%s\n' "$prior_revision"
+plexenv/bin/python scripts/restart_backend_safely.py --check-only
+plexenv/bin/python scripts/predictive_pipeline.py verify
+```
+
+With the checkout clean and `reviewed_revision` set to the approved commit,
+fast-forward the checkout and restart it under the execution lock. Keep the
+prior revision and incumbent model and publication backup available. Use the
+same reconciliation log directory for the remaining steps.
+
+```bash
+set -e -o pipefail
+test -z "$(git status --porcelain)"
+git fetch origin
+git merge --ff-only "$reviewed_revision"
+test "$(git rev-parse HEAD)" = "$reviewed_revision"
+plexenv/bin/python scripts/restart_backend_safely.py --restart
+umask 077
+reconciliation_logs=$(mktemp -d /tmp/plexintel-reconciliation-XXXXXX)
+plexenv/bin/python fetch_tautulli_data.py --mode incremental --no-embeddings --dry-run \
+  | tee "$reconciliation_logs/preview.log"
+```
+
+Review the `metadata_guid_completion` entries. The expected `would_apply` keys
+are `37091` followed by `37092`, `37203`, `37297`, `37428`, `37524`, `37566`, and
+`37625`. The eight audited Friends episodes should be deferred. Stop if the
+scope changes, the season is out of order, or collection reports a failure.
+Save the eight library rows with the read-only query below before applying the
+repair. Then run the approved incremental collection. This entry point also
+performs its regular users and watch history sync.
+
+```bash
+plexenv/bin/python fetch_tautulli_data.py --mode incremental --no-embeddings \
+  | tee "$reconciliation_logs/apply.log"
+plexenv/bin/python fetch_tautulli_data.py --mode incremental --no-embeddings --dry-run \
+  | tee "$reconciliation_logs/repeat-preview.log"
+```
+
+Confirm eight applied `provisional_guid_maturation` receipts and zero repeat
+changes for those keys. Run this check in a read-only connection to Birch.
+Match the operation IDs to `apply.log` and record the event IDs for recovery.
+Compare with the current Plex identities, coordinates and official titles, and
+check the preserved season duration and repeat Friends deferrals.
+
+```sql
+BEGIN READ ONLY;
+SELECT rating_key, media_type, title, plex_guid, parent_rating_key, show_rating_key,
+       season_number, episode_number, duration
+FROM public.library
+WHERE rating_key IN (37091,37092,37203,37297,37428,37524,37566,37625)
+ORDER BY rating_key;
+SELECT event_id, operation_id, rating_key, changes
+FROM public.metadata_ingestion_events
+WHERE rating_key IN (37091,37092,37203,37297,37428,37524,37566,37625)
+  AND reason = 'provisional_guid_maturation' AND outcome = 'applied'
+ORDER BY event_id;
+ROLLBACK;
+```
+
+Run one monitored prediction workload through the existing Acorn launcher.
+Record elapsed time and per-stage outcomes through training, scoring,
+publication and verification. Sample peak CPU and memory for the Acorn worker
+and its subprocesses. Capture Habanero available memory, memory pressure and ZFS
+ARC size, target and eviction activity before, during and after the same run.
+Check media/watch reuse and inference counts and confirm recommendations are
+servable under the verified publication.
+
+```bash
+/usr/bin/time -v ./run_daily_pipeline.sh --no-labeling 2>&1 \
+  | tee "$reconciliation_logs/pipeline.log"
+plexenv/bin/python scripts/predictive_pipeline.py verify \
+  | tee "$reconciliation_logs/verify.log"
+```
+
+For a code rollback, retain the canonical metadata and its receipts and restore
+the recorded Acorn revision. Set `prior_revision` to the recorded commit if
+using a new shell.
+
+```bash
+plexenv/bin/python scripts/restart_backend_safely.py --check-only
+git switch --detach "$prior_revision"
+plexenv/bin/python scripts/restart_backend_safely.py --restart
+```
+
+A failure before publication preserves the incumbent. If recovery approval
+calls for reverting publication, run the existing recovery command against the
+verified last-good artifact, then verify it.
+
+```bash
+plexenv/bin/python scripts/predictive_pipeline.py restore-last-good --execute
+plexenv/bin/python scripts/predictive_pipeline.py verify
+```
+
+If a reviewed data reversal is required, keep the patched correction tool
+available and keep collection idle. Reverse the episode receipts before the
+season receipt. For each applied event ID, prepare, review, validate and then
+apply its exact inverse. The tool refuses a changed row or an inverse with
+different fields. Restoring provisional GUIDs can reproduce the original
+predictive mismatch while Plex serves the canonical records.
+
+```bash
+# Set event_id to the applied receipt ID for the individual row being reversed.
+plan="$reconciliation_logs/inverse-$event_id.json"
+plexenv/bin/python -m dotenv -f .env run --no-override -- \
+  plexenv/bin/python scripts/correct_metadata.py inverse --event-id "$event_id" \
+  --operator "$USER" --reason 'Approved Season 3 metadata rollback' --output "$plan"
+plexenv/bin/python -m dotenv -f .env run --no-override -- \
+  plexenv/bin/python scripts/correct_metadata.py apply --plan "$plan" --dry-run
+plexenv/bin/python -m dotenv -f .env run --no-override -- \
+  plexenv/bin/python scripts/correct_metadata.py apply --plan "$plan"
+```
 
 ## Validation
 
