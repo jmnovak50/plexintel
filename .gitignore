@@ -42,6 +42,7 @@ artifacts/seerr-exploration/
 .env.*
 !.env.example
 .migration/
+research/
 
 # Local embedding migration outputs and operator notes
 /artifacts/embeddinggemma2/*.json
