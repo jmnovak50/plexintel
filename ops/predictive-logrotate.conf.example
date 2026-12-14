@@ -6,6 +6,6 @@
     missingok
     notifempty
     delaycompress
-    create 0640 jmnovak jmnovak
+    create 0600 jmnovak jmnovak
     su jmnovak jmnovak
 }

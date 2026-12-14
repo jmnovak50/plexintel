@@ -7,6 +7,7 @@ import pwd
 import re
 import signal
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -301,11 +302,25 @@ def _pipeline_execution_locked():
         return True  # Uncertain ownership must not turn a live run into a failure.
 
 
+def _open_pipeline_log(mode: str, *, encoding: str | None = None):
+    def owner_only_opener(path, flags):
+        fd = os.open(path, flags, 0o600)
+        try:
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    log_path = get_pipeline_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return open(log_path, mode, encoding=encoding, opener=owner_only_opener)
+
+
 def _append_pipeline_log(text: str) -> None:
     try:
-        log_path = get_pipeline_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as log_file:
+        with _open_pipeline_log("a", encoding="utf-8") as log_file:
             log_file.write(text)
     except Exception as exc:
         print(f"Failed to write pipeline log file: {exc}", file=sys.stderr)
@@ -383,9 +398,7 @@ def _log_stage_output_files(
     """Stream complete disk-backed output to the log without buffering it in RAM."""
     timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     try:
-        log_path = get_pipeline_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("ab") as log_file:
+        with _open_pipeline_log("ab") as log_file:
             header = (
                 f"\n[{timestamp}] [run:{run_id}] [stage:{stage_key}] command: {shlex.join(argv)}\n"
                 f"[{timestamp}] [run:{run_id}] [stage:{stage_key}] exit_code: {exit_code}\n"
@@ -473,7 +486,6 @@ def _update_run_heartbeat(
             """,
             (stage_key, pid, run_id),
         )
-    conn.commit()
 
 
 def _update_run_heartbeat_short(
@@ -940,9 +952,7 @@ def get_pipeline_schedule_slot(now_utc: datetime | None = None) -> dict[str, Any
         slot_dt = datetime.combine(slot_date, scheduled_time, tzinfo=tz)
         if slot_dt > now_local:
             slot_dt -= timedelta(days=1)
-        schedule_key = (
-            f"daily:{slot_dt.date().isoformat()}:{run_time}:{tz_name}"
-        )
+        schedule_key = f"daily:{slot_dt.date().isoformat()}:{tz_name}"
         return {"slot_dt": slot_dt, "schedule_key": schedule_key, "timezone": tz_name}
 
     target_weekday = WEEKDAY_INDEX[str(weekly_day).lower()]
@@ -955,16 +965,25 @@ def get_pipeline_schedule_slot(now_utc: datetime | None = None) -> dict[str, Any
     return {"slot_dt": slot_dt, "schedule_key": schedule_key, "timezone": tz_name}
 
 
+def _schedule_key_parameters(schedule_key: str) -> tuple[str, str | None]:
+    """Match the stable daily key and legacy keys at any clock time on that date."""
+    daily = re.fullmatch(r"daily:([0-9]{4}-[0-9]{2}-[0-9]{2}):(?:[0-9]{2}:[0-9]{2}:)?([^:]+)", schedule_key)
+    if daily is None:
+        return schedule_key, None
+    business_date, tz_name = daily.groups()
+    return f"daily:{business_date}:{tz_name}", f"^daily:{business_date}:[0-9]{{2}}:[0-9]{{2}}:{re.escape(tz_name)}$"
+
+
 def _has_terminal_scheduled_run_for_schedule_key(conn, schedule_key: str) -> bool:
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT 1
             FROM public.pipeline_runs
-            WHERE schedule_key = %s AND status IN %s
+            WHERE (schedule_key = %s OR schedule_key ~ %s) AND status IN %s
             LIMIT 1
             """,
-            (schedule_key, tuple(sorted(SCHEDULE_TERMINAL_STATUSES))),
+            (*_schedule_key_parameters(schedule_key), tuple(sorted(SCHEDULE_TERMINAL_STATUSES))),
         )
         return cur.fetchone() is not None
 
@@ -975,10 +994,10 @@ def _has_active_run_for_schedule_key(conn, schedule_key: str) -> bool:
             """
             SELECT 1
             FROM public.pipeline_runs
-            WHERE schedule_key = %s AND status IN %s
+            WHERE (schedule_key = %s OR schedule_key ~ %s) AND status IN %s
             LIMIT 1
             """,
-            (schedule_key, tuple(sorted(ACTIVE_SCHEDULE_STATUSES))),
+            (*_schedule_key_parameters(schedule_key), tuple(sorted(ACTIVE_SCHEDULE_STATUSES))),
         )
         return cur.fetchone() is not None
 
@@ -991,8 +1010,8 @@ def _scheduled_retry_state(conn, schedule_key: str, *, now_utc: datetime | None 
                 AND s.status='failed'
                 ORDER BY CASE s.stage_key WHEN 'controller_dispatch' THEN 2
                     WHEN 'embeddinggemma2_generation' THEN 1 ELSE 0 END DESC,s.stage_id DESC LIMIT 1) AS exit_code
-            FROM public.pipeline_runs r WHERE r.schedule_key=%s AND r.status='failed'
-            ORDER BY r.run_id DESC LIMIT 1""",(schedule_key,))
+            FROM public.pipeline_runs r WHERE (r.schedule_key = %s OR r.schedule_key ~ %s) AND r.status='failed'
+            ORDER BY r.run_id DESC LIMIT 1""", _schedule_key_parameters(schedule_key))
         row=cur.fetchone()
     if row is None:return None
     if not isinstance(row,dict):row=dict(zip(('failures','completed_at','exit_code'),row))
@@ -1077,6 +1096,7 @@ def run_pipeline(
     run_started_monotonic = time.monotonic()
     try:
         if schedule_key is not None and delivery_type == "scheduled":
+            schedule_key, _ = _schedule_key_parameters(schedule_key)
             with _pipeline_connection() as conn:
                 _reconcile_cancel_requested_runs(conn,execution_lock_held=True)
                 if _has_terminal_scheduled_run_for_schedule_key(conn, schedule_key):
@@ -1401,6 +1421,7 @@ def purge_pipeline_runs(*, keep: int) -> dict[str, int]:
                     FROM ranked_terminal_runs
                     WHERE retention_rank > %s
                       AND schedule_key IS DISTINCT FROM %s
+                      AND NOT COALESCE(schedule_key ~ %s, false)
                 )
                 DELETE FROM public.pipeline_runs
                 WHERE run_id IN (SELECT run_id FROM purge_candidates)
@@ -1409,7 +1430,7 @@ def purge_pipeline_runs(*, keep: int) -> dict[str, int]:
                 (
                     tuple(sorted(TERMINAL_RUN_STATUSES)),
                     keep,
-                    current_schedule_key,
+                    *_schedule_key_parameters(current_schedule_key),
                 ),
             )
             deleted_rows = list(cur.fetchall() or [])

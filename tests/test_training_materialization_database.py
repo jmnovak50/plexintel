@@ -227,7 +227,8 @@ def private_pipeline_logs(store):
     from contextlib import contextmanager
     store.query('''CREATE TEMP TABLE pipeline_runs(run_id integer GENERATED ALWAYS AS IDENTITY,
         status text,delivery_type text,schedule_key text,notes text,completed_at timestamptz,
-        last_heartbeat_at timestamptz,current_pid integer,current_stage_key text,cancel_requested_at timestamptz)''')
+        last_heartbeat_at timestamptz,current_pid integer,current_stage_key text,cancel_requested_at timestamptz,
+        started_at timestamptz DEFAULT now())''')
     store.query('''CREATE TEMP TABLE pipeline_run_stages(stage_id integer GENERATED ALWAYS AS IDENTITY,
         run_id integer,stage_key text,status text,exit_code integer,completed_at timestamptz,stderr_tail text)''')
     class PrivateLogs:
@@ -239,6 +240,12 @@ def private_pipeline_logs(store):
                     def fetchone(self):return cur.fetchone()
                     def fetchall(self):return cur.fetchall()
                 yield Cursor()
+
+        def commit(self):
+            store.conn.commit()
+
+        def close(self):
+            pass  # The store fixture owns the connection and its private tables.
     return PrivateLogs()
 
 
@@ -272,3 +279,98 @@ def test_recovery_outcome_is_not_a_consumed_slot_or_retry_failure_in_real_sql(st
     store.query("INSERT INTO pg_temp.pipeline_runs(status,delivery_type,schedule_key,completed_at) VALUES('failed','scheduled','failed-slot',now())")
     store.query("INSERT INTO pg_temp.pipeline_run_stages(run_id,stage_key,status,exit_code) VALUES(2,'embeddinggemma2_generation','failed',75),(2,'controller_dispatch','failed',78)")
     assert pipeline._scheduled_retry_state(private_pipeline_logs,'failed-slot')['status']=='requires_operator'
+
+
+@pytest.mark.parametrize('terminal_status', ['success', 'cancelled'])
+def test_retiming_catches_up_only_an_unconsumed_business_date(store, private_pipeline_logs, monkeypatch, terminal_status):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from api.services import pipeline_service as pipeline
+
+    clock = datetime(2026, 12, 12, 8, 0, tzinfo=ZoneInfo('America/Chicago'))
+    real_slot = pipeline.get_pipeline_schedule_slot
+    settings = {'pipeline.enabled': True, 'pipeline.run_time': '10:03'}
+    monkeypatch.setattr(pipeline, 'get_setting_value', lambda key, default=None: settings.get(key, default))
+    monkeypatch.setattr(pipeline, 'get_pipeline_schedule_slot', lambda: real_slot(clock))
+    monkeypatch.setattr(pipeline, 'connect_db', lambda: private_pipeline_logs)
+    dispatch = Mock(return_value={'status': 'dispatched'})
+    monkeypatch.setattr(pipeline, 'run_pipeline', dispatch)
+    current = 'daily:2026-12-11:America/Chicago'
+    store.query("""INSERT INTO pg_temp.pipeline_runs(status,delivery_type,schedule_key) VALUES
+        ('success','manual',NULL), ('success','scheduled','daily:2026-12-10:07:03:America/Chicago'),
+        ('success','scheduled','daily:2026-12-11:07:03:America/New_York'),
+        ('success','scheduled','weekly:2026-12-11:07:03:America/Chicago')""")
+    assert pipeline.run_scheduled_pipeline() == {'status': 'dispatched'}
+    assert dispatch.call_args.kwargs['schedule_key'] == current
+    dispatch.reset_mock()
+    store.query("""INSERT INTO pg_temp.pipeline_runs(status,delivery_type,schedule_key)
+        VALUES(%s,'scheduled','daily:2026-12-11:07:03:America/Chicago')""", (terminal_status,))
+    assert pipeline.run_scheduled_pipeline() == {'status': 'already_ran', 'schedule_key': current}
+    dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize('active_status', ['started', 'cancel_requested'])
+def test_under_lock_recheck_sees_legacy_active_run_after_preflight(store, private_pipeline_logs, monkeypatch, tmp_path, active_status):
+    from api.services import pipeline_service as pipeline
+
+    current = 'daily:2026-12-11:America/Chicago'
+    legacy = 'daily:2026-12-11:07:03:America/Chicago'
+    real_lock = pipeline.try_acquire_pipeline_lock
+    monkeypatch.setattr(pipeline, 'get_pipeline_lock_path', lambda: tmp_path / 'pipeline.lock')
+    monkeypatch.setattr(pipeline, 'get_pipeline_log_path', lambda: tmp_path / 'pipeline.log')
+    monkeypatch.setattr(pipeline, 'get_pipeline_schedule_slot', lambda: {'schedule_key': current})
+    monkeypatch.setattr(pipeline, 'get_setting_value', lambda key, default=None: key == 'pipeline.enabled' or default)
+    monkeypatch.setattr(pipeline, 'connect_db', lambda **kwargs: private_pipeline_logs)
+    forbidden = Mock(side_effect=AssertionError('Must not launch a concurrent worker'))
+    monkeypatch.setattr(pipeline, '_run_stage_process', forbidden)
+
+    def acquire_after_preflight(*, source):
+        lock = real_lock(source=source)
+        assert lock is not None
+        assert real_lock(source='other-controller') is None
+        store.query("""INSERT INTO pg_temp.pipeline_runs(status,delivery_type,schedule_key,last_heartbeat_at,
+            current_pid,current_stage_key,cancel_requested_at) VALUES
+            (%s,'scheduled',%s,now(),123,'predictive_daily',now())""", (active_status, legacy))
+        return lock
+
+    # Let the test observe the still-active marker without signaling a real PID.
+    monkeypatch.setattr(pipeline, '_reconcile_cancel_requested_runs', lambda *args, **kwargs: 0)
+    monkeypatch.setattr(pipeline, 'try_acquire_pipeline_lock', acquire_after_preflight)
+    assert pipeline.run_scheduled_pipeline() == {'status': 'already_running', 'schedule_key': current}
+    forbidden.assert_not_called()
+    lock = real_lock(source='after-recheck')
+    assert lock is not None
+    lock.release()
+
+
+def test_daily_retry_and_purge_match_legacy_and_stable_keys(store, private_pipeline_logs, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from api.services import pipeline_service as pipeline
+
+    now = datetime(2026, 12, 12, 14, tzinfo=timezone.utc)
+    daily = 'daily:2026-12-12:Etc/GMT+6'
+    legacy = 'daily:2026-12-12:07:03:Etc/GMT+6'
+    unrelated = 'daily:2026-12-12:08:00:Etc/GMT6'
+    settings = {'pipeline.max_attempts': 3, 'pipeline.retry_backoff_seconds': 300}
+    monkeypatch.setattr(pipeline, 'get_setting_value', lambda key, default=None: settings.get(key, default))
+    monkeypatch.setattr(pipeline, 'get_pipeline_schedule_slot', lambda: {'schedule_key': daily})
+    monkeypatch.setattr(pipeline, 'connect_db', lambda **kwargs: private_pipeline_logs)
+    for key in (legacy, daily, unrelated):
+        row = store.query("""INSERT INTO pg_temp.pipeline_runs(status,delivery_type,schedule_key,started_at,completed_at)
+            VALUES('failed','scheduled',%s,%s,%s) RETURNING run_id""", (key, now, now))
+        store.query("""INSERT INTO pg_temp.pipeline_run_stages(run_id,stage_key,status,exit_code)
+            VALUES(%s,'predictive_daily','failed',75)""", (row['run_id'],))
+    retry = pipeline._scheduled_retry_state(private_pipeline_logs, daily, now_utc=now)
+    assert retry['status'] == 'retry_backoff' and retry['schedule_key'] == daily
+    assert datetime.fromisoformat(retry['retry_at']) == now + timedelta(minutes=5)
+    assert pipeline._scheduled_retry_state(private_pipeline_logs, daily, now_utc=now + timedelta(minutes=5)) is None
+    settings['pipeline.max_attempts'] = 2
+    assert pipeline._scheduled_retry_state(private_pipeline_logs, daily, now_utc=now)['status'] == 'retry_exhausted'
+    store.query("UPDATE pg_temp.pipeline_run_stages SET exit_code=78 WHERE run_id=2")
+    assert pipeline._scheduled_retry_state(private_pipeline_logs, daily, now_utc=now)['status'] == 'requires_operator'
+    store.query("INSERT INTO pg_temp.pipeline_runs(status,delivery_type,started_at) VALUES('success','manual',%s)",
+                (now + timedelta(hours=1),))
+    assert pipeline.purge_pipeline_runs(keep=1) == {'keep': 1, 'deleted_count': 1}
+    assert [row['schedule_key'] for row in store.query(
+        'SELECT schedule_key FROM pg_temp.pipeline_runs ORDER BY run_id', many=True,
+    )] == [legacy, daily, None]

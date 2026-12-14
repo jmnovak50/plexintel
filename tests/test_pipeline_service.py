@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import os
 import signal
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -83,10 +85,39 @@ class PipelineScheduleSlotTests(unittest.TestCase):
             mock_gsv.side_effect = gsv
             fixed = datetime(2026, 4, 28, 10, 30, 0, tzinfo=ZoneInfo("America/Chicago"))
             slot = pipeline_service.get_pipeline_schedule_slot(fixed)
-            self.assertIn("daily:", slot["schedule_key"])
-            self.assertIn("03:00", slot["schedule_key"])
-            self.assertIn("America/Chicago", slot["schedule_key"])
+            self.assertEqual(slot["schedule_key"], "daily:2026-04-28:America/Chicago")
+            self.assertEqual(slot["slot_dt"].hour, 3)
             self.assertEqual(slot["timezone"], "America/Chicago")
+
+    def test_daily_retime_preserves_identity_for_latest_due_date(self):
+        tz = ZoneInfo("America/Chicago")
+        cases = (
+            ("07:03", "10:03", 6, 11, 11),
+            ("07:03", "10:03", 8, 12, 11),
+            ("07:03", "10:03", 11, 12, 12),
+            ("10:03", "07:03", 6, 11, 11),
+            ("10:03", "07:03", 8, 11, 12),
+            ("10:03", "07:03", 11, 12, 12),
+        )
+        for original, changed, hour, old_day, new_day in cases:
+            with self.subTest(original=original, changed=changed, hour=hour):
+                clock = datetime(2026, 12, 12, hour, 30, tzinfo=tz)
+                for run_time, day in ((original, old_day), (changed, new_day)):
+                    with patch.object(pipeline_service, "get_setting_value", side_effect=(
+                        "daily", "sunday", run_time, tz.key,
+                    )):
+                        slot = pipeline_service.get_pipeline_schedule_slot(clock)
+                    self.assertEqual(slot["schedule_key"], f"daily:2026-12-{day}:{tz.key}")
+                    self.assertEqual(slot["slot_dt"].isoformat(timespec="minutes"), f"2026-12-{day}T{run_time}-06:00")
+
+    def test_weekly_slot_keeps_clock_in_key_and_recovers_latest_due_week(self):
+        tz = ZoneInfo("America/Chicago")
+        with patch.object(pipeline_service, "get_setting_value", side_effect=(
+            "weekly", "sunday", "10:03", tz.key,
+        )):
+            slot = pipeline_service.get_pipeline_schedule_slot(datetime(2026, 12, 13, 7, 30, tzinfo=tz))
+        self.assertEqual(slot["schedule_key"], f"weekly:2026-12-06:10:03:{tz.key}")
+        self.assertEqual(slot["slot_dt"], datetime(2026, 12, 6, 10, 3, tzinfo=tz))
 
     def test_run_scheduled_pipeline_disabled(self):
         with patch.object(pipeline_service, "get_setting_value", return_value=False):
@@ -137,6 +168,37 @@ class PipelineRetentionTests(unittest.TestCase):
 
 
 class PipelineStageTests(unittest.TestCase):
+    def test_log_append_and_recreation_keep_owner_only_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / 'pipeline.log'
+            rotated = path.with_suffix('.log.1')
+            with patch.object(pipeline_service, 'get_pipeline_log_path', return_value=path):
+                pipeline_service._append_pipeline_log('launcher\n')
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                path.chmod(0o664)
+                before = path.stat()
+                pipeline_service._append_pipeline_log('status\n')
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual((path.stat().st_ino, path.stat().st_uid, path.stat().st_gid),
+                                 (before.st_ino, before.st_uid, before.st_gid))
+                path.rename(rotated)
+                pipeline_service._log_stage_output_files(
+                    run_id=1, stage_key='fixture', argv=['fixture'], stdout_file=io.BytesIO(b'output\n'),
+                    stderr_file=io.BytesIO(b'diagnostics\n'), exit_code=0,
+                )
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertIn(b'output\n', path.read_bytes())
+                self.assertIn(b'diagnostics\n', path.read_bytes())
+                self.assertEqual(rotated.read_bytes(), b'launcher\nstatus\n')
+
+    def test_heartbeat_transaction_commits_once(self):
+        conn = FakeConnection([])
+        with patch.object(pipeline_service, 'connect_db', return_value=conn):
+            pipeline_service._update_run_heartbeat_short(run_id=1, stage_key='source_sync', pid=123)
+        self.assertEqual(conn.executed[0][1], ('source_sync', 123, 1))
+        self.assertEqual(conn.commit_count, 1)
+        self.assertTrue(conn.closed)
+
     def test_daily_dispatch_does_not_consult_generation_or_label_authorization_before_worker(self):
         with patch.object(pipeline_service,'get_setting_value',side_effect=AssertionError('No early labeling policy read')):
             stages=pipeline_service.build_pipeline_stages()
@@ -505,7 +567,7 @@ class PipelineRunTests(unittest.TestCase):
         mock_run_pipeline.assert_not_called()
         executed_sql = " ".join(sql for sql, _params in conn.executed)
         self.assertIn("status IN", executed_sql)
-        self.assertIn(("cancelled", "success"), [params[1] for _sql, params in conn.executed if params][0:1])
+        self.assertIn(("cancelled", "success"), [params[-1] for _sql, params in conn.executed if params][0:1])
 
     def test_run_scheduled_pipeline_reconciles_cancel_requested_before_retry(self):
         conn = FakeConnection(
