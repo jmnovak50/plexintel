@@ -649,11 +649,16 @@ def _has_sql_content(sql: str) -> bool:
     return False
 
 
-def apply_dimension_schema(conn):
+def apply_dimension_schema(conn, *, only: str | None = None):
     """Idempotent additive migration; never execute model or labeling work."""
+    paths = sorted((Path(__file__).parent / 'migrations').glob('*.sql'))
+    if only is not None:
+        paths = [path for path in paths if path.name == only]
+        if not paths:
+            raise ValueError(f'Unknown application migration: {only}')
     with conn.cursor() as cur:
         cur.execute('SELECT pg_advisory_xact_lock(184725, 0)')
-        for path in sorted((Path(__file__).parent / 'migrations').glob('*.sql')):
+        for path in paths:
             sql = path.read_text()
             if _has_sql_content(sql):
                 cur.execute(sql)

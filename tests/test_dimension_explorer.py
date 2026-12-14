@@ -61,7 +61,9 @@ def database(monkeypatch):
     monkeypatch.setattr(explorer,'connect_db',connect)
     monkeypatch.setattr(governance,'connect_db',connect)
     from api.db.schema import apply_dimension_schema
+    from api.services.app_settings import ensure_settings_schema
     with connect() as conn:
+        ensure_settings_schema(conn)
         apply_dimension_schema(conn)
         # Repeat to test idempotency with data intact.
         apply_dimension_schema(conn)
@@ -94,6 +96,87 @@ def database(monkeypatch):
                 ('fixture-a',103,0,0.2)""")
             cur.execute("INSERT INTO embedding_label_history(dimension,old_label,new_label,change_reason) VALUES (0,'Older wording','Shared wording','fixture'),(0,'Even older','Older wording','fixture')")
     return connect, config
+
+
+def test_recommendation_view_rechecks_live_playhead_with_saved_scoring_policy(database):
+    from api.db.schema import apply_dimension_schema
+    from api.services.app_settings import resolve_settings
+    from api.services.recommendation_query_service import _build_recommendations_query
+
+    connect, _ = database
+    key = 'scoring.watched_engagement_threshold'
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('''INSERT INTO library(rating_key,title,media_type,duration)
+                        SELECT x,'Fixture title '||x,'movie',6000000 FROM generate_series(110,119) AS x;
+                       INSERT INTO recommendations(id,username,rating_key,predicted_probability,rank,scored_at)
+                        SELECT x,'fixture-a',x,CASE WHEN x=117 THEN .69 ELSE .75 END,x,'2026-09-01'
+                        FROM generate_series(110,119) AS x;
+                       INSERT INTO watch_history(watch_id,username,rating_key,percent_complete,played_duration) VALUES
+                       (110,'fixture-a',110,60,3600),
+                       (111,'fixture-a',111,89.99,5400),
+                       (112,'fixture-a',112,.90,0),
+                       (113,'fixture-a',113,85,5100),(114,'fixture-a',113,90,300),
+                       (115,'fixture-a',114,65,6000),(116,'fixture-a',114,65,6000),
+                       (117,'fixture-a',116,'NaN',6000),(118,'fixture-a',116,101,6000),
+                       (119,'fixture-a',118,.85,8000),(120,'fixture-a',119,90.01,0);
+                       INSERT INTO training_data(id,username,rating_key,label,label_source)
+                        VALUES(110,'fixture-a',110,0,'watch_history');
+                       INSERT INTO user_feedback(username,rating_key,feedback,suppress)
+                        VALUES('fixture-a',115,'never_watch',true);
+                       UPDATE embedding_feature_config SET metadata=metadata || '{
+                         "architecture":"public-text-predictor/1.0","ordering":"media_text,user",
+                         "feature_space_id":"fixture-space","contract_hash":"fixture-contract",
+                         "encoder_digest":"fixture-encoder","model_sha256":"fixture-model"
+                       }'::jsonb WHERE active;
+                       UPDATE embedding_labels SET config_id=(SELECT config_id FROM embedding_feature_config WHERE active),
+                         feature_space_id='fixture-space',contract_hash='fixture-contract',encoder_digest='fixture-encoder';
+                       INSERT INTO shap_prediction_context(username,rating_key,config_id,model_version,scored_at)
+                        SELECT 'fixture-a',101,config_id,'fixture-model','2026-09-01'
+                        FROM embedding_feature_config WHERE active;
+                       GRANT SELECT ON public.expanded_recs_w_label_v TO PUBLIC''')
+        apply_dimension_schema(conn, only='002_dimension_explanation_view.sql')
+
+        def receipt():
+            cur.execute('''SELECT oid,relowner,relacl FROM pg_class
+                           WHERE oid='public.expanded_recs_w_label_v'::regclass''')
+            identity = cur.fetchone()
+            cur.execute('SELECT * FROM public.expanded_recs_w_label_v LIMIT 0')
+            columns = [(c.name,c.type_code) for c in cur.description]
+            cur.execute('''SELECT DISTINCT ev_class FROM pg_rewrite r JOIN pg_depend d ON d.objid=r.oid
+                           WHERE d.refobjid='public.expanded_recs_w_label_v'::regclass ORDER BY 1''')
+            return identity,columns,cur.fetchall()
+
+        def listed():
+            query, params = _build_recommendations_query(username='fixture-a',view='movies',
+                show_rating_key=None,season_rating_key=None,search=None,sort=None,display_threshold=.70)
+            cur.execute(query,params)
+            return {row[1] for row in cur.fetchall() if row[1]>=110}
+
+        before = receipt()
+        assert listed() == set()
+        cur.execute("SELECT semantic_themes FROM expanded_recs_w_label_v WHERE username='fixture-a' AND rating_key=101")
+        explanation = cur.fetchone()[0]
+        assert explanation == 'spacecraft, Shared wording, Second wording'
+        apply_dimension_schema(conn, only='007_recommendation_playhead_eligibility.sql')
+        assert receipt() == before
+        cur.execute("SELECT semantic_themes FROM expanded_recs_w_label_v WHERE username='fixture-a' AND rating_key=101")
+        assert cur.fetchone()[0] == explanation
+        cur.execute('DELETE FROM public.app_settings WHERE key=%s',(key,))
+        assert resolve_settings(conn=conn,require_database=True,keys=[key])[key].value==.50
+        assert listed() == {116}
+        cur.execute("INSERT INTO app_settings(key,raw_value,source) VALUES (%s,NULL,'default')",(key,))
+        assert listed() == {116}
+        cur.execute("UPDATE app_settings SET raw_value='0.90',source='admin_ui' WHERE key=%s",(key,))
+        assert resolve_settings(conn=conn,require_database=True,keys=[key])[key].value==.90
+        assert listed() == {110,111,114,116,118}
+        cur.execute("UPDATE app_settings SET raw_value='0.80' WHERE key=%s",(key,))
+        assert listed() == {110,114,116}
+        cur.execute("UPDATE watch_history SET percent_complete=95 WHERE watch_id=110")
+        assert listed() == {114,116}
+        apply_dimension_schema(conn, only='002_dimension_explanation_view.sql')
+        assert receipt() == before
+        assert listed() == set()
+        conn.rollback()
 
 
 def test_full_inventory_search_scope_and_no_join_multiplication(database):

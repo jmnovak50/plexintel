@@ -77,6 +77,27 @@ progress therefore provides no completion evidence. Seeking can advance the
 playhead, so the reported position measures progress and cannot establish
 exact coverage of the title.
 
+The shared listing view checks the same saved scoring setting against current
+grouped history for the published rating key. A newly completed title leaves the
+list when history updates, even if the next scoring job has yet to run. The
+scorer continues to handle verified aliases when building the publication.
+The listing view reads the database setting directly and uses `0.50` when
+there is no saved value. Application setup imports configured environment
+defaults into the settings table.
+
+To apply just the recommendation listing migration to an initialized
+deployment, run from the Acorn checkout:
+
+```bash
+cd /opt/plexintel
+plexenv/bin/python scripts/migrate_dimension_explorer.py --only 007_recommendation_playhead_eligibility.sql
+```
+
+To roll back the view, first revert the deploying source revision so application
+startup cannot reapply the correction, then use the same command with
+`--only 002_dimension_explanation_view.sql`. Both migrations replace the view
+in place and leave saved recommendation and SHAP rows untouched.
+
 To refresh saved recommendations and SHAP explanations with the active model,
 run from the deployed checkout on Acorn:
 

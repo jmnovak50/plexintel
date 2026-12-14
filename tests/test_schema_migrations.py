@@ -75,6 +75,17 @@ def test_filename_order_and_advisory_lock_are_preserved(migrations, connection):
     ]
 
 
+def test_apply_one_migration_by_exact_filename(migrations, connection):
+    (migrations / '001_previous.sql').write_text('SELECT 1;')
+    (migrations / '007_selected.sql').write_text('SELECT 7;')
+    schema.apply_dimension_schema(connection, only='007_selected.sql')
+    assert connection.cursor.return_value.__enter__.return_value.execute.call_args_list == [
+        call(LOCK_SQL), call('SELECT 7;'),
+    ]
+    with pytest.raises(ValueError, match='Unknown application migration'):
+        schema.apply_dimension_schema(connection, only='../007_selected.sql')
+
+
 @pytest.mark.parametrize('sql', ['THIS IS INVALID SQL;', '/* unterminated', '/* nested /* open */'])
 def test_real_sql_errors_fail_initialization_and_close_connection(migrations, connection, sql):
     (migrations / '001_noop.sql').write_text(SUPERSEDED_SQL)
