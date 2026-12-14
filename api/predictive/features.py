@@ -8,6 +8,7 @@ from .contracts import ContractError, FEATURE_VERSION, LABEL_VERSION, cosine, fi
 from .recovery import CanonicalTitles, IdentityError, IDENTITY_POLICY
 SUPERVISION_POLICY = 'canonical-retrospective-feedback/1.0'
 FOUR_STATE_SOURCE_AT = '2026-03-07T18:13:11+00:00'
+DEFAULT_WATCHED_ENGAGEMENT_THRESHOLD = 0.5
 
 def feedback_provenance(feedback):
     if feedback is None:
@@ -211,8 +212,9 @@ def unseen_training_candidates(snapshot, media, identity=None):
         candidates.append((owner, key, events, f, cutoff))
     return (candidates, dict(skips))
 
-def unseen_candidate_keys(media, events, feedback, owner, identity=None, *, quarantined_groups=None):
-    """Preserve the existing watched threshold/suppression rules across aliases."""
+def unseen_candidate_keys(media, events, feedback, owner, identity=None, *, quarantined_groups=None,
+                          watched_threshold=DEFAULT_WATCHED_ENGAGEMENT_THRESHOLD):
+    """Exclude completed and suppressed titles across canonical aliases."""
     identity = identity or CanonicalTitles(media)
     from .eligibility_quarantine import suppression_scope
     scopes = set()
@@ -221,11 +223,13 @@ def unseen_candidate_keys(media, events, feedback, owner, identity=None, *, quar
         if event['username'] != owner:
             continue
         canonical = identity.identity(event['rating_key'])
-        parent = media[str(event['rating_key'])]
-        runtime = runtime_seconds(parent)
         percent = event.get('percent_complete')
-        ratio = (percent / 100 if percent >= 1 else percent) if percent is not None else 0
-        if ratio >= 0.5 or (runtime and event.get('played_seconds') is not None and (event['played_seconds'] / runtime >= 0.5)):
+        # Grouped history reports the furthest playhead reached across resume
+        # sessions. Played seconds can count repeated or overlapping material.
+        if percent is None or not 0 <= percent <= 100:
+            continue
+        ratio = percent / 100 if percent >= 1 else percent
+        if ratio >= watched_threshold:
             watched.add(canonical)
     for f in feedback:
         if f['username'] == owner and f.get('suppress') and (f.get('feedback') != 'interested'):

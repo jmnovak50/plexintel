@@ -10,7 +10,7 @@ from api.predictive.contracts import (
     ContractError, specification, fingerprint, metadata, modality_contract,
 )
 from api.predictive.features import (
-    ProfileContext, chronological_split, feature_row, training_rows,
+    ProfileContext, chronological_split, feature_row, label_for, training_rows,
     unseen_candidate_keys, training_plan, show_heldout_plan, SUPERVISION_POLICY, Vocabulary,
 )
 from api.predictive.io import SourceError
@@ -140,6 +140,38 @@ def test_alias_watched_and_suppressed_candidates_are_removed_without_suppressing
     partial=dict(g['snapshot']['events'][1],played_seconds=600,percent_complete=10)
     assert str(live) in unseen_candidate_keys(m,[partial],[],'viewer')
     assert str(live) not in unseen_candidate_keys(m,[partial],g['snapshot']['feedback'],'viewer')
+
+
+@pytest.mark.parametrize(('progress','eligible'), [(60,True),(85,True),(89.99,True),
+    (90,False),(90.01,False),(.8999,True),(.9,False),(None,True),(float('nan'),True)])
+def test_candidate_completion_uses_configured_progress_boundary(example,progress,eligible):
+    _,media,_,old,live,make_event=example
+    event=dict(make_event(4,old,6),percent_complete=progress)
+    assert (str(live) in unseen_candidate_keys(media,[event],[],'viewer',watched_threshold=.90)) is eligible
+
+
+def test_candidates_use_resumed_progress_without_adding_replayed_seconds(example):
+    _,media,_,old,live,make_event=example
+    first=dict(make_event(4,old,6),played_seconds=3600,percent_complete=60)
+    repeat=dict(make_event(5,live,6),played_seconds=3600,percent_complete=60)
+    grouped_repeat=dict(first,played_seconds=7200)
+    grouped_resume=dict(first,played_seconds=5200,percent_complete=90)
+    resume=dict(repeat,played_seconds=1800,percent_complete=90)
+    for events in ([],[first,repeat],[grouped_repeat],[dict(grouped_repeat,percent_complete=None)]):
+        assert str(live) in unseen_candidate_keys(media,events,[],'viewer',watched_threshold=.90)
+    for events in ([first,resume],[grouped_resume]):
+        assert str(live) not in unseen_candidate_keys(media,events,[],'viewer',watched_threshold=.90)
+
+
+def test_mature_passive_negative_remains_eligible_but_never_watch_excludes(example):
+    g,media,_,old,live,make_event=example
+    event=dict(make_event(4,old,6),played_seconds=3900,percent_complete=65)
+    label=label_for([event],None,6000,'episode',g['snapshot']['as_of'],tv_days=30,
+                    positive_minimum=.90,negative_maximum=.82)
+    assert label[0]==0
+    feedback=[dict(g['snapshot']['feedback'][0],feedback='never_watch',suppress=True)]
+    assert str(live) in unseen_candidate_keys(media,[event],[],'viewer',watched_threshold=.90)
+    assert str(live) not in unseen_candidate_keys(media,[event],feedback,'viewer',watched_threshold=.90)
 
 
 @pytest.mark.parametrize('feedback,label,weight,source', [

@@ -23,6 +23,109 @@ from .pending import PendingVectors
 ROOT=Path(__file__).resolve().parents[2]
 
 
+def _published_scoring_inputs(conn, incumbent, snapshot):
+    """Attach saved availability and the exact published feature space without inference."""
+    from .features import compatible
+    from .history_scope import partition_history
+    from .prepare import cache
+
+    snapshot = partition_history(snapshot)
+    snapshot['as_of'] = incumbent['completed_at']
+    inputs = {key: incumbent[key] for key in ('contract','contract_hash','feature_space_id')}
+    inputs['snapshot'] = snapshot
+    vectors = {}
+    for kind in ('media_text','watch','user'):
+        vectors[kind] = {}
+        for key, saved in cache(conn,kind,commit=False).items():
+            row = dict(saved['provenance'],embedding=saved['embedding'])
+            compatible(row,inputs,kind)
+            vectors[kind][key] = row
+    for kind, records, field in (('media_text',snapshot['media'],'rating_key'),
+                                  ('watch',snapshot['events'],'watch_id')):
+        saved = vectors[kind]
+        if saved.keys() != {str(row[field]) for row in records}:
+            raise ContractError('Score-only source coverage differs from the published '+kind+' vectors')
+        for row in records:
+            previous = saved[str(row[field])]['source']
+            if any(key not in previous or previous[key] != value for key,value in row.items()):
+                raise ContractError('Score-only source values differ from the published '+kind+' vectors')
+            if kind=='watch':
+                row.update(available_at=previous.get('available_at'),
+                           verified_started_at=previous.get('verified_started_at'))
+    return inputs,vectors['media_text'],vectors['watch'],vectors['user']
+
+
+def run_score_only(conn, directory, *, output=lambda event:print(json.dumps(event),flush=True)):
+    """Publish scores and SHAP while preserving the entire fitted release."""
+    import resource
+    from api.services.app_settings import resolve_settings
+    from .contracts import utc
+    from .diagnostics import ranking_comparison
+    from .scoring import settings as scoring_settings
+
+    started = time.monotonic()
+    directory = Path(directory).resolve()
+    reporter = Reporter(output)
+    code_sha = source_sha256()
+    register_vector(conn)
+    with writer_lock(conn):
+        with reporter.span('source_sync'):
+            conn.set_session(readonly=True,isolation_level='REPEATABLE READ')
+            try:
+                incumbent = current_config(conn)
+                if not incumbent:
+                    raise ContractError('Score-only publication requires an active incumbent')
+                bundle,vocabulary = load_model(incumbent)
+                policy = scoring_settings(conn=conn)
+                reporter.log_titles = resolve_settings(keys=['embeddings.log_titles'],
+                    require_database=True,conn=conn)['embeddings.log_titles'].value
+                with conn.cursor() as cur:
+                    cur.execute('SELECT transaction_timestamp(),(SELECT count(*) FROM public.recommendations)')
+                    scored_at,previous_count = cur.fetchone()
+                scored_at = utc(scored_at).isoformat()
+                reporter.bind(fingerprint([incumbent['model_sha256'],scored_at]))
+                snapshot = source.read_snapshot(conn)
+                source_hash = source_signature(conn,snapshot=snapshot)
+                inputs,media,watches,users = _published_scoring_inputs(conn,incumbent,snapshot)
+            finally:
+                conn.rollback()
+                conn.set_session(readonly=False,isolation_level='READ COMMITTED')
+        reporter.done('source_sync',quarantined=inputs['snapshot']['watch_coverage']['quarantined_watch_events'])
+        for stage in ('media_text','watch','users','training_data','train_model','semantic_labels'):
+            reporter.skip(stage)
+        with reporter.span('score_model',users=len(users)):
+            install_staging(conn,recommendations_only=True)
+            count = stage_predictions(conn,score(inputs,media,watches,users,bundle,vocabulary,policy=policy,
+                progress=lambda **metrics:reporter.progress('score_model',**metrics),
+                log=lambda operation,**fields:reporter.log('score_model',operation,**fields)),incumbent,scored_at)
+            ranks = ranking_comparison(conn)
+            with conn.cursor() as cur:
+                cur.execute('''SELECT count(*),count(*) FILTER (WHERE n.predicted_probability IS DISTINCT FROM o.predicted_probability)
+                    FROM prepared_recommendations n JOIN public.recommendations o USING(username,rating_key)''')
+                common,changed = cur.fetchone()
+            conn.commit()
+        reporter.done('score_model',predictions=count)
+        if source_sha256()!=code_sha:
+            raise ContractError('Predictor source changed during execution; no publication')
+        with reporter.span('publication'):
+            counts = publish(conn,incumbent,incumbent,source_hash,backup_directory=directory,scoring_policy=policy)
+        reporter.done('publication',predictions=count)
+        try:
+            with reporter.span('verification'):
+                if verify(conn,incumbent)!=counts:
+                    raise ContractError('Post-commit population mismatch')
+                conn.commit()
+        except Exception:
+            raise ContractError('Publication committed but final verification is incomplete; run read-only verify before retrying') from None
+        reporter.done('verification',verified_vectors=sum(counts[k] for k in ('media_embeddings','watch_embeddings','user_embeddings')))
+        reporter.done('shap',timing_known=False,contexts=counts['shap_prediction_context'],contributions=counts['shap_impact'])
+        return dict(verified=True,score_only=True,model_sha256=incumbent['model_sha256'],scored_at=scored_at,
+            model_completed_at=incumbent['completed_at'],watched_engagement_threshold=policy['scoring.watched_engagement_threshold'],
+            previous_recommendations=previous_count,common_recommendations=common,changed_common_probabilities=changed,
+            counts=counts,ranking_comparison=ranks,stage_seconds=reporter.elapsed,
+            predictive_seconds=time.monotonic()-started,peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+
+
 def run(conn,directory,*,frozen_source=None,plex=None,encoder=None,allow_stored_history=False,
         incumbent_evaluation=None,collect=True,policy=None,output=lambda event:print(json.dumps(event),flush=True),label=True):
     started=time.monotonic();directory=Path(directory).resolve()

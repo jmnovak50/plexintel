@@ -35,8 +35,6 @@ def settings():
     values={k:v.value for k,v in resolve_settings(keys=keys,require_database=True).items()}
     if float(values['training.watch_embed_min_engagement'])!=0.5:
         raise ContractError('Changed watch qualification requires a separately versioned contract')
-    if float(values['scoring.watched_engagement_threshold'])!=0.5:
-        raise ContractError('Changed scoring qualification requires a separately versioned contract')
     for key,expected in [('training.interested_sample_weight',.75),('training.watched_like_sample_weight',3.),
                          ('training.negative_sample_weight',5.),('training.feedback_bonus',.1)]:
         if float(values[key])!=expected:

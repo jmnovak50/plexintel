@@ -4,10 +4,20 @@ from collections import defaultdict
 import math
 import numpy as np
 from .contracts import cosine,utc
-from .features import ProfileContext,feature_row,unseen_candidate_keys
+from .features import DEFAULT_WATCHED_ENGAGEMENT_THRESHOLD,ProfileContext,feature_row,unseen_candidate_keys
 from .recovery import CanonicalTitles,IdentityError
 from .eligibility_quarantine import profile_exclusions
 from .progress import media_log_fields
+
+
+def settings(*, conn=None, lock=False):
+    from api.services.app_settings import resolve_settings
+
+    keys = ['scoring.shap_'+name for name in ('targeting_strategy','max_items','max_items_overall',
+        'max_items_movie','max_items_tv','raw_min_dims','raw_max_dims','raw_cumabs_target')]
+    keys.append('scoring.watched_engagement_threshold')
+    return {key: item.value for key, item in resolve_settings(
+        keys=keys, require_database=True, conn=conn, lock=lock).items()}
 
 
 def shap_targets(predictions,media,policy):
@@ -53,15 +63,15 @@ def raw_shap(values,policy):
 def score(inputs,media,watches,users,bundle,vocabulary,*,progress=lambda **metrics:None,policy=None,log=None):
     import xgboost as xgb
     if policy is None:
-        from api.services.app_settings import resolve_settings
-        keys=['scoring.shap_'+name for name in ('targeting_strategy','max_items','max_items_overall','max_items_movie','max_items_tv','raw_min_dims','raw_max_dims','raw_cumabs_target')]
-        policy={k:v.value for k,v in resolve_settings(keys=keys,require_database=True).items()}
+        policy=settings()
+    watched_threshold=policy.get('scoring.watched_engagement_threshold',DEFAULT_WATCHED_ENGAGEMENT_THRESHOLD)
     identity=CanonicalTitles(media);snapshot=inputs['snapshot']
     for number,owner in enumerate(sorted(users),1):
         events=[e for e in snapshot['events'] if e['username']==owner]
         scopes=set()
         try:
-            candidates=unseen_candidate_keys(media,events,snapshot['feedback'],owner,identity,quarantined_groups=scopes)
+            candidates=unseen_candidate_keys(media,events,snapshot['feedback'],owner,identity,
+                quarantined_groups=scopes,watched_threshold=watched_threshold)
             excluded=profile_exclusions(identity,scopes) if scopes else set()
             cutoff=utc(snapshot['as_of'])+timedelta(microseconds=1)
             context=ProfileContext(inputs,media,watches,events,owner,cutoff,excluded_keys=excluded,identity=identity)

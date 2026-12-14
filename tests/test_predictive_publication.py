@@ -119,6 +119,83 @@ def digest(conn):
         return cur.fetchone()[0]
 
 
+def test_score_only_reuses_incumbent_and_rolls_back_failed_replacement(db,tmp_path,monkeypatch):
+    from api.predictive import runner
+
+    snapshot,plex,encoder=populate(db)
+    run(db,tmp_path,frozen_source=snapshot,policy=snapshot['_fixture_policy'],plex=plex,
+        encoder=encoder,collect=False,label=False,output=lambda _:None)
+    incumbent=current_config(db)
+    model=Path(incumbent['model_path']).read_bytes()
+    with db.cursor() as cur:
+        cur.execute('''CREATE TABLE app_settings(key text PRIMARY KEY,raw_value text,source text,
+                       updated_at timestamptz,updated_by text,description text);
+                       INSERT INTO app_settings(key,raw_value,source) VALUES
+                       ('scoring.watched_engagement_threshold','0.90','admin_ui'),
+                       ('training.movie_revisit_pending_days','30','admin_ui'),
+                       ('training.tv_revisit_pending_days','30','admin_ui')''')
+    db.commit()
+
+    def rows(table):
+        with db.cursor() as cur:
+            cur.execute(sql.SQL('SELECT ctid, to_jsonb(t) FROM {} t ORDER BY ctid').format(sql.Identifier(table)))
+            return cur.fetchall()
+
+    data_tables=('embedding_feature_config','training_data','media_embeddings','watch_embeddings',
+                 'user_embeddings','app_settings')
+    saved={table:rows(table) for table in data_tables}
+    predictions=('recommendations','shap_impact','shap_prediction_context','shap_dimension_stats_current')
+    before={table:rows(table) for table in predictions}
+    assert all(row['rating_key']!=2 for _,row in before['recommendations'])
+    db.commit()
+    for name in ('prepare','TextEncoder','train','save_model','stage_vectors','stage_training'):
+        monkeypatch.setattr(runner,name,Mock(side_effect=AssertionError(name)))
+    publish=runner.publish
+
+    def failed_publish(*args,**kwargs):
+        def failpoint(table):
+            if table=='shap_impact':
+                raise RuntimeError('interrupted score-only swap')
+        return publish(*args,**kwargs,failpoint=failpoint)
+
+    monkeypatch.setattr(runner,'publish',failed_publish)
+    with pytest.raises(RuntimeError,match='interrupted score-only swap'):
+        runner.run_score_only(db,tmp_path,output=lambda _:None)
+    assert {table:rows(table) for table in predictions}==before
+    db.commit()
+
+    def changed_policy(*args,**kwargs):
+        with db.cursor() as cur:
+            cur.execute("UPDATE app_settings SET raw_value='0.85' WHERE key='scoring.watched_engagement_threshold'")
+        db.commit()
+        return publish(*args,**kwargs)
+
+    monkeypatch.setattr(runner,'publish',changed_policy)
+    with pytest.raises(ContractError,match='Scoring settings changed'):
+        runner.run_score_only(db,tmp_path,output=lambda _:None)
+    assert {table:rows(table) for table in predictions}==before
+    with db.cursor() as cur:
+        cur.execute("UPDATE app_settings SET raw_value='0.90' WHERE key='scoring.watched_engagement_threshold'")
+    db.commit()
+    saved['app_settings']=rows('app_settings')
+    db.commit()
+
+    monkeypatch.setattr(runner,'publish',publish)
+    events=[]
+    result=runner.run_score_only(db,tmp_path,output=events.append)
+    assert result['verified'] and result['score_only'] and result['watched_engagement_threshold']==.9
+    assert result['common_recommendations']==len(before['recommendations'])
+    assert result['changed_common_probabilities']==0
+    after=[r for _,r in rows('recommendations')]
+    assert {r['username'] for r in after if r['rating_key']==2}=={'viewer-one','viewer-two'}
+    assert result['counts']['shap_prediction_context']>0
+    assert all(r['model_version']==incumbent['model_sha256'] for _,r in rows('shap_prediction_context'))
+    assert {table:rows(table) for table in data_tables}==saved
+    assert Path(incumbent['model_path']).read_bytes()==model
+    assert {event['stage_key'] for event in events if event.get('status')=='skipped'} >= {
+        'media_text','watch','users','training_data','train_model'}
+
+
 @pytest.mark.parametrize('explain',[True,False])
 def test_prediction_staging_sets_generation_time_without_changing_snapshot_or_public_rows(db,explain):
     install_staging(db)

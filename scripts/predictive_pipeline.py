@@ -8,14 +8,14 @@ from dotenv import load_dotenv
 from api.db.connection import connect_db
 from api.predictive.artifacts import current_config
 from api.predictive.publication import verify,restore_last_good
-from api.predictive.runner import run
-from api.predictive.failures import classify_failure,failure_message
+from api.predictive.runner import run,run_score_only
+from api.predictive.failures import RunFailure,classify_failure,failure_message
 
 
 def main(argv=None):
     load_dotenv(ROOT/'.env',override=False)  # Explicit checkout only; no ancestor discovery.
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('daily','verify','restore-last-good'))
+    parser.add_argument('action',choices=('daily','verify','restore-last-good','score-only'))
     parser.add_argument('--execute',action='store_true',help='Run writes to the explicitly configured database')
     parser.add_argument('--artifacts',default=str(ROOT/'.secrets/predictor'))
     parser.add_argument('--no-labeling',action='store_true')
@@ -24,7 +24,10 @@ def main(argv=None):
     parser.add_argument('--encoder-host',help='Isolated/local Gemma 2 endpoint for replay rebuild')
     parser.add_argument('--incumbent-evaluation',type=Path,help='Initial cutover baseline JSON with model_sha256 and average_precision')
     args=parser.parse_args(argv)
-    if args.action!='verify' and not args.execute:parser.error('Daily writes require --execute and an explicitly configured destination')
+    if args.action!='verify' and not args.execute:parser.error('Publication writes require --execute and an explicitly configured destination')
+    if args.action=='score-only' and any((args.no_labeling,args.allow_stored_history,args.frozen_inputs,
+                                          args.encoder_host,args.incumbent_evaluation)):
+        parser.error('Daily training options are unavailable with score-only')
     if args.frozen_inputs and (not args.no_labeling or not args.encoder_host):
         parser.error('Frozen qualification requires --no-labeling and an explicit --encoder-host')
     conn=None
@@ -35,6 +38,15 @@ def main(argv=None):
             result=dict(verification_only=True,counts=verify(conn,current_config(conn)))
         elif args.action=='restore-last-good':
             result=restore_last_good(conn,args.artifacts)
+        elif args.action=='score-only':
+            from api.services.pipeline_service import try_acquire_pipeline_lock
+            lock=try_acquire_pipeline_lock(source='predictive-score-only')
+            if lock is None:
+                raise RunFailure('PIPELINE_LOCK_HELD','Score-only publication requires the shared pipeline lock',retryable=True)
+            try:
+                result=run_score_only(conn,args.artifacts)
+            finally:
+                lock.release()
         else:
             baseline=json.loads(args.incumbent_evaluation.read_text()) if args.incumbent_evaluation else None
             replay={}

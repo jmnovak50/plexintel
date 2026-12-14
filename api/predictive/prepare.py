@@ -16,7 +16,7 @@ TABLES={'media_text':('media_embeddings','rating_key'),'watch':('watch_embedding
         'user':('user_embeddings','username')}
 
 
-def cache(conn,kind):
+def cache(conn,kind,*,commit=True):
     table,key=TABLES[kind]
     with conn.cursor(name='predictor_vectors_'+uuid4().hex) as cur:
         cur.execute(sql.SQL('SELECT {}::text,embedding::text,provenance FROM public.{}').format(
@@ -26,7 +26,8 @@ def cache(conn,kind):
             for key,values,provenance in batch:
                 if key in rows:raise ContractError('Duplicate current-vector source keys')
                 rows[key]=dict(provenance=provenance or {},embedding=json.loads(values) if values and provenance else None)
-    conn.commit()  # Never hold a read transaction across local encoder requests.
+    if commit:
+        conn.commit()  # Never hold a read transaction across local encoder requests.
     return rows
 
 

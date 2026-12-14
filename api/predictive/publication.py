@@ -23,6 +23,7 @@ from .pending import reconcile
 
 PUBLISHED=('media_embeddings','watch_embeddings','user_embeddings','training_data','recommendations',
            'shap_impact','shap_dimension_stats_current','shap_prediction_context','embedding_feature_config')
+PREDICTIONS=('recommendations','shap_impact','shap_dimension_stats_current','shap_prediction_context')
 SOURCE=('library','watch_history','user_feedback','media_genres','genres','media_actors','actors','media_directors','directors')
 LOCK=(184726,72)
 
@@ -54,9 +55,9 @@ def source_signature(conn, *, snapshot=None):
     return digest.hexdigest()
 
 
-def install_staging(conn):
+def install_staging(conn, *, recommendations_only=False):
     with conn.cursor() as cur:
-        for table in PUBLISHED:
+        for table in PREDICTIONS if recommendations_only else PUBLISHED:
             if table=='embedding_feature_config':continue
             cur.execute(sql.SQL('DROP TABLE IF EXISTS {}').format(sql.Identifier('pg_temp','prepared_'+table)))
             cur.execute(sql.SQL('CREATE TEMP TABLE {} (LIKE public.{}) ON COMMIT PRESERVE ROWS').format(
@@ -129,16 +130,18 @@ def stage_predictions(conn,predictions,config,as_of):
     return count
 
 
-def verify(conn,config,*,prepared=False):
+def verify(conn,config,*,prepared=False,recommendations_only=False):
     """Verify model checksum/layout and each vector's physical provenance."""
     load_model(config)
     prefix='pg_temp.prepared_' if prepared else 'public.'
+    prepared_inputs=prepared and not recommendations_only
+    input_prefix='pg_temp.prepared_' if prepared_inputs else 'public.'
     counts={}
     with conn.cursor() as cur:
         for kind,(table,key) in TABLES.items():
             with conn.cursor(name='predictor_verify_'+uuid4().hex) as stream:
-                stream.execute(sql.SQL('SELECT embedding::text,provenance FROM {}').format(sql.Identifier('pg_temp' if prepared else 'public',
-                    'prepared_'+table if prepared else table)))
+                stream.execute(sql.SQL('SELECT embedding::text,provenance FROM {}').format(sql.Identifier(
+                    'pg_temp' if prepared_inputs else 'public','prepared_'+table if prepared_inputs else table)))
                 count=0
                 while True:
                     batch=stream.fetchmany(128)
@@ -152,10 +155,11 @@ def verify(conn,config,*,prepared=False):
                         count+=1
             counts[table]=count
         for table in ('training_data','recommendations','shap_impact','shap_prediction_context'):
-            cur.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier('pg_temp' if prepared else 'public',
-                'prepared_'+table if prepared else table)));counts[table]=cur.fetchone()[0]
+            staged=prepared_inputs if table=='training_data' else prepared
+            cur.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier('pg_temp' if staged else 'public',
+                'prepared_'+table if staged else table)));counts[table]=cur.fetchone()[0]
         with conn.cursor(name='predictor_verify_training_'+uuid4().hex) as stream:
-            stream.execute(f'SELECT embedding::text,diagnostics FROM {prefix}training_data')
+            stream.execute(f'SELECT embedding::text,diagnostics FROM {input_prefix}training_data')
             while True:
                 batch=stream.fetchmany(128)
                 if not batch:break
@@ -165,7 +169,7 @@ def verify(conn,config,*,prepared=False):
                         raise ContractError('Training feature materialization differs from prepared vector')
         cur.execute(f'''SELECT count(*) FROM {prefix}recommendations WHERE predicted_probability NOT BETWEEN 0 AND 1''')
         if cur.fetchone()[0]:raise ContractError('Invalid prediction probabilities')
-        cur.execute(f'''SELECT username,diagnostics->>'canonical_identity',count(*) FROM {prefix}training_data
+        cur.execute(f'''SELECT username,diagnostics->>'canonical_identity',count(*) FROM {input_prefix}training_data
             GROUP BY 1,2 HAVING count(*)>1 OR diagnostics->>'canonical_identity' IS NULL LIMIT 1''')
         if cur.fetchone():raise ContractError('Duplicate/missing canonical training identities')
         cur.execute(f'''SELECT 1 FROM {prefix}shap_prediction_context WHERE config_id<>%s OR model_version<>%s LIMIT 1''',
@@ -266,8 +270,14 @@ def restore_last_good(conn,directory):
         return dict(verified=True,verification_only=True,counts=counts,model_sha256=config['model_sha256'])
 
 
-def publish(conn,config,expected_config,expected_source,*,backup_directory,failpoint=lambda stage:None,pending_metrics=None):
-    expected=verify(conn,config,prepared=True)
+def publish(conn,config,expected_config,expected_source,*,backup_directory,failpoint=lambda stage:None,
+            pending_metrics=None,scoring_policy=None):
+    recommendations_only=scoring_policy is not None
+    if recommendations_only and config!=expected_config:
+        raise ContractError('Score-only publication requires the exact incumbent configuration')
+    expected=verify(conn,config,prepared=True,recommendations_only=recommendations_only)
+    if recommendations_only and not expected['recommendations']:
+        raise ContractError('Score-only publication has no prepared recommendations')
     conn.commit()
     try:
         with conn.cursor() as cur:
@@ -280,8 +290,14 @@ def publish(conn,config,expected_config,expected_source,*,backup_directory,failp
             if source_signature(conn)!=expected_source:raise ContractError('Source data changed during preparation')
             if expected_config:backup(conn,backup_directory)
             failpoint('backed_up')
-            cleanup=reconcile(conn,backup_verified=bool(expected_config and expected_config.get('architecture')=='public-text-predictor/1.0'))
-            for table in PUBLISHED:
+            if recommendations_only:
+                from .scoring import settings
+                if settings(conn=conn,lock=True)!=scoring_policy:
+                    raise ContractError('Scoring settings changed during preparation')
+                cleanup={}
+            else:
+                cleanup=reconcile(conn,backup_verified=bool(expected_config and expected_config.get('architecture')=='public-text-predictor/1.0'))
+            for table in PREDICTIONS if recommendations_only else PUBLISHED:
                 if table=='embedding_feature_config':continue
                 if table in {value[0] for value in TABLES.values()}:
                     key=next(value[1] for value in TABLES.values() if value[0]==table)
@@ -293,9 +309,10 @@ def publish(conn,config,expected_config,expected_source,*,backup_directory,failp
                     cur.execute(sql.SQL('DELETE FROM public.{}').format(sql.Identifier(table)))
                     cur.execute(sql.SQL('INSERT INTO public.{} SELECT * FROM {}').format(sql.Identifier(table),sql.Identifier('prepared_'+table)))
                 failpoint(table)
-            cur.execute('UPDATE public.embedding_feature_config SET active=false WHERE active')
-            cur.execute('''INSERT INTO public.embedding_feature_config(config_id,metadata,active) VALUES(%s,%s,true)
-                ON CONFLICT(config_id) DO UPDATE SET metadata=EXCLUDED.metadata,active=true''',(config['config_id'],Json(config)))
+            if not recommendations_only:
+                cur.execute('UPDATE public.embedding_feature_config SET active=false WHERE active')
+                cur.execute('''INSERT INTO public.embedding_feature_config(config_id,metadata,active) VALUES(%s,%s,true)
+                    ON CONFLICT(config_id) DO UPDATE SET metadata=EXCLUDED.metadata,active=true''',(config['config_id'],Json(config)))
             if verify(conn,config)!=expected:raise ContractError('Public materialization differs from prepared counts')
             failpoint('verified')
         try:conn.commit()

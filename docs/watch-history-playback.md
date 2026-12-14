@@ -60,6 +60,40 @@ raw IP values were displayed. This design assumes one stable configured Tautulli
 history database; switching servers/restoring/reusing source IDs requires a
 separately reviewed namespace/reconciliation procedure.
 
+## Recommendation completion
+
+Predictive scoring compares recorded playhead progress with
+`scoring.watched_engagement_threshold` (default `0.50`). It excludes a
+movie or episode once a recorded playhead reaches the threshold, including
+progress from a resumed session and progress on a verified alias. Passive
+training labels and revisit windows do not determine recommendation eligibility.
+Existing explicit suppression and display rules still apply.
+
+Tautulli reports the furthest playhead reached within a group. The scorer
+does not add playback seconds or progress percentages across groups. Replays
+and overlapping sessions can count the same content more than once, and the
+stored records lack starting playhead positions. Missing or below-threshold
+progress therefore provides no completion evidence. Seeking can advance the
+playhead, so the reported position measures progress and cannot establish
+exact coverage of the title.
+
+To refresh saved recommendations and SHAP explanations with the active model,
+run from the deployed checkout on Acorn:
+
+```bash
+cd /opt/plexintel
+plexenv/bin/python scripts/predictive_pipeline.py score-only --execute
+```
+
+The command uses the pipeline locks and checks the incumbent model, its saved
+inputs, and the published vectors before scoring. It stops if the active inputs
+require new vectors or if the source or scoring settings change during the run.
+Progress and publication statistics are reported on standard output. The
+existing backup and transactional swap cover the recommendation and SHAP
+tables. The incumbent's fitted settings and timestamp stay attached to the
+model. `verify` checks the publication, and `daily` continues to fit and
+publish a model.
+
 ## Independent ingestion
 
 - `full`/`incremental`: existing grouped history path in `fetch_tautulli_data.py`

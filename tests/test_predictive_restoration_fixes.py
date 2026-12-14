@@ -119,8 +119,10 @@ def test_policy_database_read_is_strict_and_configurable_boundaries_are_validate
     assert resolver.call_args.kwargs['require_database'] is True
     assert values['training.engagement_threshold']==.6
     values['training.engagement_threshold']=.7
+    values['scoring.watched_engagement_threshold']=.90
     resolver.side_effect=lambda **kw:{k:SimpleNamespace(value=values[k]) for k in kw['keys']}
     assert source.settings()['training.engagement_threshold']==.7
+    assert source.settings()['scoring.watched_engagement_threshold']==.90
     values['training.negative_engagement_threshold']=.7
     with pytest.raises(ContractError,match='strictly below'):source.settings()
 
@@ -138,3 +140,27 @@ def test_explanation_settings_preserve_all_prediction_values_and_ranks(example):
     second=list(score(g,m,w,{'viewer':{}},{'model':classifier},vocab,policy=dict(policy,**{'scoring.shap_max_items':0})))
     assert first and all(row['shap'] for row in first) and not any(row['shap'] for row in second)
     assert [{k:v for k,v in r.items() if k!='shap'} for r in first]==[{k:v for k,v in r.items() if k!='shap'} for r in second]
+
+
+def test_active_scoring_resolves_watched_threshold_and_preserves_common_scores(example,monkeypatch):
+    from api.predictive.scoring import score
+    from api.services import app_settings
+
+    g,media,watches,_,live,_=example
+    g['snapshot']['feedback']=[]
+    vocab=Vocabulary.fit(training_rows(g,media,watches)[0])
+    classifier=Mock()
+    classifier.predict_proba.side_effect=lambda matrix:np.column_stack((.3-.1*matrix[:,0],.7+.1*matrix[:,0]))
+    bundle={'model':classifier}
+    old_policy={'scoring.shap_targeting_strategy':'global','scoring.shap_max_items':0}
+    earlier={r['key']:r for r in score(g,media,watches,{'viewer':{}},bundle,vocab,policy=old_policy)}
+    policy=dict(old_policy,**{'scoring.watched_engagement_threshold':.90})
+    resolver=Mock(side_effect=lambda **kwargs:{key:SimpleNamespace(value=policy.get(key)) for key in kwargs['keys']})
+    monkeypatch.setattr(app_settings,'resolve_settings',resolver)
+    after={r['key']:r for r in score(g,media,watches,{'viewer':{}},bundle,vocab)}
+    assert resolver.call_args.kwargs['require_database'] is True
+    assert 'scoring.watched_engagement_threshold' in resolver.call_args.kwargs['keys']
+    assert live not in earlier and live in after
+    assert earlier.keys() < after.keys()
+    assert all(after[key]['probability']==row['probability'] for key,row in earlier.items())
+    assert after[live]['rank']==1 and after[2]['rank']>earlier[2]['rank']
