@@ -70,12 +70,12 @@ than treating coordinate names or SHAP values as assertions. Existing review,
 provenance and audit controls remain useful; coordinate analysis remains useful
 for diagnostics. A replacement descriptor store or classifier is not implemented
 here. Existing labels, assessments, histories, search and Dimension Explorer
-remain available, and automatic labeling stays disabled.
+remain available. The November presentation rollout did not change the labeling schedule.
 
 ## Deployment and rollback
 
 Deploy the coherent backend and committed frontend with the existing shared
-pipeline exclusion and guarded backend restart on birch. Verify no active
+pipeline exclusion and [guarded backend restart on Acorn](pipeline-log-recovery.md). Verify no active
 pipeline or labeling worker, preserve scheduling and current slot behavior, and
 compare protected data/artifacts/settings before and after. No database migration,
 imports, predictive run or labeling job is required. Keep historical hashed
@@ -86,7 +86,7 @@ Rollback only the presentation code/build to that baseline under the same guard;
 keep the connection flag, persistence, invalidation and existing source data.
 Do not drop tables or restore old metadata/labels as a presentation rollback.
 
-Production activation of this presentation was verified on November 24, 2026,
+Production activation of this presentation was verified on Birch on November 24, 2026,
 using application commit `9d74a60`; subsequent operator-documentation commits do
 not change its runtime files. Actual public HTTPS desktop/mobile screenshots,
 recipient digest preview, authorized REST results, warm-reuse checks and the

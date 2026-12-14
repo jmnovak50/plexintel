@@ -69,7 +69,7 @@ The existing source contract is unchanged: the normalized endpoint hash plus `ru
 
 ### Database target and accepted temporary exception
 
-The active deployment remains `plexintel-backend.service`, running directly on the host as `jmnovak`, from `/home/jmnovak/projects/plexintel`, using `plexenv/bin/uvicorn api.main:app` and the existing `.env`. Main PID 1633 and service start time 2026-10-27 23:45:34 CDT matched the earlier preflight. No Docker orchestration or backend restart was involved.
+During the October preflight, `plexintel-backend.service` ran on Birch as `jmnovak`, from `/home/jmnovak/projects/plexintel`, using `plexenv/bin/uvicorn api.main:app` and the existing `.env`. Main PID 1633 and service start time 2026-10-27 23:45:34 CDT matched the earlier preflight. Current application deployment uses [Acorn](../AGENTS.md#production). The database evidence below concerns Birch.
 
 Read-only reconfirmation established:
 

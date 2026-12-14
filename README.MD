@@ -20,7 +20,7 @@ Production training excludes direct `actor_*` binary model features by default b
 
 Auth: Plex OAuth PIN-based login
 
-Hosting: Raspberry Pi (or any Linux system)
+Production runs on Acorn. See [Production in AGENTS.md](AGENTS.md#production) for the deployment target, storage, database, and inference host.
 
 🚀 Features
 
@@ -38,7 +38,7 @@ Hosting: Raspberry Pi (or any Linux system)
 
 🔐 Plex login support
 
-🛠️ Setup
+🛠️ Development setup
 
 1. Clone the repo
 
@@ -83,25 +83,15 @@ Start the app, sign in as an admin user, then open `/admin/settings` to configur
 
 ⚙️ Nightly Pipeline
 
-The repo includes `run_daily_pipeline.sh`, which runs the full sequence (Tautulli sync, embeddings, training data, train, score, batch labeling). You can either:
+Acorn's in-app scheduler owns the production schedule. Preserve its configured frequency, run time, and time zone during deployment. Use **Admin → Pipeline runs** (`/admin/pipeline`) to inspect retained production runs.
 
-**Option A — In-app scheduler (recommended when the API is always running)**
-In **Admin → Settings → Nightly pipeline**, enable the scheduler and set frequency, day (for weekly), local run time, and timezone. The FastAPI process runs a background poll (default every 60s; override with `PIPELINE_SCHEDULER_INTERVAL_SECONDS`). Disable with `PIPELINE_SCHEDULER_ENABLED=false`. Monitor runs under **Admin → Pipeline runs** (`/admin/pipeline`).
+The in-app scheduler and the manual `run_daily_pipeline.sh` launcher use the same predictive worker. Production entry points share the file lock at `logs/daily-pipeline.lock` by default, and the worker also takes a database advisory lock. Semantic dimension labeling is an optional media-only stage after verified publication. It uses its own cloud authorization and spending limits.
 
-Admin, in-app scheduler, CLI, and cron launches share a non-blocking OS file lock at `logs/daily-pipeline.lock`. A concurrent launch exits/refuses with “Pipeline already running” instead of starting a second pipeline. Override the shared location with `PIPELINE_LOCK_PATH`; every launch environment must resolve that variable to the same underlying file (the Docker compose log bind mount does this for the default path).
-
-The scheduled pipeline scores all users with `score_model.py --all-users`. SHAP targeting is media-aware by default: it separately targets the configured top movie recommendations, displayed TV show recommendations, and a modest overall catch-all instead of relying on one global rank list. The legacy global SHAP mode remains available in Admin settings, but the recommended default is per-media-type targeting so movie explanations are not crowded out by episode-heavy rankings.
-
-Daily scheduled labeling is coverage-oriented by default. The batch label stage runs `batch_label_embeddings.py --selection_mode coverage --limit 25 --dim_type all --label --save_label`, which labels only dimensions that can unlock missing semantic themes for currently SHAP-enabled recommendation cards. `importance`, `hybrid`, and `refresh_existing_labels` are available in Admin settings for manual quality-review or broader label expansion runs; they should not be the daily default because they can spend LLM work on dimensions that do not unlock current recommendation cards, or revisit labels that are already saved.
-
-In-app pipeline runs also append the complete stdout/stderr for every stage to `logs/pipeline.log` by default. Override the destination with `PIPELINE_LOG_PATH`; in Docker, map the host log directory to `/app/logs` and set `PIPELINE_LOG_PATH=/app/logs/pipeline.log`.
+Worker stdout and stderr are retained in per-run files. The combined log and the guarded restart procedure are documented in [Pipeline log recovery](docs/pipeline-log-recovery.md).
 
 Admins can cancel an active in-app run from **Admin → Pipeline runs**. Cancellation is cooperative: the API marks the run for cancellation, the active stage receives `SIGTERM`, and it is force-killed if it does not exit within the grace period. Cancelled scheduled runs count as terminal for that schedule slot, so the scheduler will not immediately retry the same nightly run. This control does not apply to host cron jobs that launch `run_daily_pipeline.sh` outside the API process.
 
-**Option B — Cron**
-Schedule `run_daily_pipeline.sh` with cron on the host. Running individual Python stages bypasses the whole-pipeline lock and is not a supported concurrent launch method. It remains clearer operationally to disable the in-app schedule when cron owns the schedule, even though duplicate full-script launches are now refused by the shared lock.
-
-The cron script uses the same coverage-oriented label defaults. To explicitly pass `--refresh_existing` for a manual quality-review run, use `run_daily_pipeline.sh --refresh-existing` or set `PIPELINE_REFRESH_EXISTING_LABELS=true`. Keep it off for normal daily runs.
+For independent installations, use one scheduler owner if you choose to schedule `run_daily_pipeline.sh` externally.
 
 📦 Prerequisites
 

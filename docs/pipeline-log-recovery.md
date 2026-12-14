@@ -34,11 +34,11 @@ Completed stages remain intact; active/unreached stages become failed/skipped.
 The reconciliation timestamp is explicitly not presented as a known worker-exit
 time. Production-run checkpoints and their resumability are unchanged.
 
-Use the guarded deployment command, which holds the shared execution lock
+On Acorn, use the guarded deployment command, which holds the shared execution lock
 through the existing service restart and refuses active pipeline/labeling jobs:
 
 ```bash
-cd /home/jmnovak/projects/plexintel
+cd /opt/plexintel
 plexenv/bin/python scripts/restart_backend_safely.py --check-only
 plexenv/bin/python scripts/restart_backend_safely.py --restart
 ```

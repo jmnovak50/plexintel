@@ -1,5 +1,5 @@
-# Prepare only. Install after separate deployment approval; adjust checkout path.
-/home/jmnovak/projects/plexintel/logs/pipeline.log {
+# Acorn production example. Install only with explicit log rotation approval.
+/opt/plexintel/logs/pipeline.log {
     size 20M
     rotate 4
     compress

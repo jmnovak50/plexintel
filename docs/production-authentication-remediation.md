@@ -2,6 +2,8 @@
 
 **October 30, 2026 — operational corrections PASS.** One controlled restart completed at **12:14:01 CDT**. The authentication blockers are corrected; Content Discovery has **not** been deployed or enabled. The operator subsequently confirmed fresh Plex sign-in and administrator access.
 
+This records the former Birch application deployment. Current production uses the [Acorn application directory](../AGENTS.md#production).
+
 ## Causes and corrections
 
 | Cause | Correction |
@@ -12,7 +14,7 @@
 | Uvicorn trusted only loopback, so proxied HTTPS appeared as HTTP | Set `FORWARDED_ALLOW_IPS=127.0.0.1,::1,10.200.1.2`. The exact proxy address was independently confirmed through Docker network metadata and a tagged request reaching the backend. No wildcard/subnet trust, proxy ACL change or weaker Origin check was introduced. |
 | Plex identity lookup logged raw account responses | Removed response-body and exception-content prints from `api/services/plex_service.py`; regression tests cover XML, JSON, malformed and denied responses. |
 
-The authoritative configuration remains `/home/jmnovak/projects/plexintel/.env`, owner/group **1000:1000**, **0600**, Git-ignored. The systemd `EnvironmentFile` supplies it; dotenv does not override exported values. No competing signer definition or unit/drop-in change was introduced. Only four configuration keys changed: `SESSION_SECRET`, `PLEXINTEL_AGENT_SERVICE_TOKEN_FILE`, `SESSION_COOKIE_SECURE`, `FORWARDED_ALLOW_IPS`. All other parsed settings remain exact.
+At the time, Birch's systemd `EnvironmentFile` was `/home/jmnovak/projects/plexintel/.env`, owner/group **1000:1000**, **0600**, Git-ignored. Dotenv does not override exported values. No competing signer definition or unit/drop-in change was introduced. Only four configuration keys changed: `SESSION_SECRET`, `PLEXINTEL_AGENT_SERVICE_TOKEN_FILE`, `SESSION_COOKIE_SECURE`, `FORWARDED_ALLOW_IPS`. All other parsed settings matched the pre-change snapshot.
 
 The existing REST credential is the local file described by the original provisioning procedure. Backend and adapter verification used that unchanged credential; the live external OpenWebUI instance's stored valve/token was not inspected or replaced.
 

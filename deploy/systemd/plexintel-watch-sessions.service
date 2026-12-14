@@ -6,11 +6,11 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=jmnovak
-WorkingDirectory=/home/jmnovak/projects/plexintel
+WorkingDirectory=/opt/plexintel
 Environment=WATCH_SESSIONS_CREDENTIALS_FILE=/home/jmnovak/.config/plexintel/watch-sessions.env
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/home/jmnovak/projects/plexintel/plexenv/bin/python /home/jmnovak/projects/plexintel/fetch_tautulli_data.py --mode watch-sessions-sync
+ExecStart=/opt/plexintel/plexenv/bin/python /opt/plexintel/fetch_tautulli_data.py --mode watch-sessions-sync
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

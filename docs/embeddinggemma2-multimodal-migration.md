@@ -188,7 +188,7 @@ Daily reporting separates metadata/image/watch inference counts and seconds, pro
 
 ## Manual Operator Runbook — Complete Step-by-Step Migration
 
-**Primary operating mode: one explicit command at a time in an SSH terminal on birch.** The operator executes these commands after review; the assistant has not executed the full migration. No stage launches the next major stage. `--approved-production-change` authorizes only the named command; it does not authorize promotion or a restart. Read-only inspections can write a requested local report file but do not modify the database.
+**Historical procedure from the former Birch application deployment.** This section preserves the commands for the retired migration path. See [Acorn production instructions](../AGENTS.md#production) for current operations. Each historical command applied to one stage. Read-only inspections could write a local report without modifying the database.
 
 Concise reference:
 

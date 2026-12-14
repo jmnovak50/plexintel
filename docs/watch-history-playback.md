@@ -272,17 +272,18 @@ session key was absent/too short. The optional restricted reader LOGIN
 changed in production. The checked-in Compose file now requires the existing
 DATABASE_URL from private .env instead of embedding an application password.
 
-## Birch deployment runbook — commands prepared, not executed
+## Acorn deployment runbook
 
 ### 1. Configure existing credentials privately
 
-Run as jmnovak on Birch. The setup helper prompts invisibly for the **existing**
+Run as `jmnovak` on Acorn. The production database and restricted playback
+session login remain on Birch. The setup helper prompts invisibly for the **existing**
 session password and Tautulli API key; it neither rotates credentials nor creates
 accounts. It refuses overwrite, symlinks and public permissions. A private file
 is necessary for unattended use; do not paste secrets into shell arguments.
 
 ```bash
-cd /home/jmnovak/projects/plexintel
+cd /opt/plexintel
 umask 077
 plexenv/bin/python scripts/configure_watch_sessions.py
 plexenv/bin/python scripts/configure_watch_sessions.py --check
@@ -297,8 +298,8 @@ database, model-write denial, zero policy, empty IP column and enabled trigger.
 For a nondefault path set WATCH_SESSIONS_CREDENTIALS_FILE; update the unit too.
 Environment-only configurations remain supported when the default file is absent.
 
-Ensure `.env` contains the exact existing application DATABASE_URL (unchanged
-credential) before Compose deployment. Secure it, without printing it:
+Ensure Acorn's `.env` retains the existing application DATABASE_URL before a
+backend deployment. Secure it without printing it:
 
 ```bash
 chmod 600 .env
@@ -333,13 +334,12 @@ PYTOKEN
 Set these nonsecret settings in backend private `.env`:
 
 ```dotenv
-PLEXINTEL_AGENT_SERVICE_TOKEN_FILE=/home/jmnovak/projects/plexintel/.secrets/agent-rest.token
+PLEXINTEL_AGENT_SERVICE_TOKEN_FILE=/opt/plexintel/.secrets/agent-rest.token
 PLEXINTEL_AGENT_SERVICE_SCOPES="plexintel.read plexintel.read_all"
 ```
 
-This is the direct-Python host path used by the production service. A separately
-managed Compose runtime with the repository mounted at `/app` instead uses
-`/app/.secrets/agent-rest.token`; do not use that container path on the host.
+The Acorn systemd service uses the `/opt/plexintel` path. A separate Compose
+installation with the repository mounted at `/app` uses `/app/.secrets/agent-rest.token`.
 The file is excluded from Git and Docker build context. Transfer the same credential through an approved
 private channel to an owner-only file readable by the OpenWebUI pipeline runtime,
 set its PLEXINTEL_API_TOKEN_FILE to that runtime's path, or populate its
@@ -357,8 +357,8 @@ if indefinite unattended access is intended.
 ### 3. Optional restricted reader cutover
 
 Existing capability roles and the session LOGIN must not be recreated; do not
-rerun 004 or capability provisioning scripts. For defense in depth, a separately
-approved DBA session can create the currently absent reader login:
+rerun 004 or capability provisioning scripts. If inspection on Birch confirms
+the optional reader login is absent, a separately approved DBA session can create it:
 
 ```sql
 CREATE ROLE plexintel_history_api LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
@@ -376,12 +376,12 @@ operation, recommended hardening; it does not replace REST identity enforcement.
 ### 4. Deploy backend only after the prerequisites pass
 
 ```bash
-cd /home/jmnovak/projects/plexintel
-docker compose build backend
-docker compose up -d --no-deps backend
+cd /opt/plexintel
+plexenv/bin/python scripts/restart_backend_safely.py --check-only
+plexenv/bin/python scripts/restart_backend_safely.py --restart
 ```
 
-This restarts the integrated FastAPI/MCP backend, not a separate MCP container.
+After synchronizing approved source, this restarts the existing integrated FastAPI/MCP service.
 The host raw collector does not need an application restart. Verify public ingress
 and direct backend access independently (the external allowlist can deny earlier
 than REST, in which case record that and run identity probes from an allowed

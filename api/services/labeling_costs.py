@@ -110,6 +110,10 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+class PromptAttemptLimitExceeded(BudgetExceeded):
+    pass
+
+
 class LabelingError(RuntimeError):
     """Content-free diagnostic; never embeds a prompt, response or credential."""
     def __init__(self, code, category, message, *, details=None, transient=False):
@@ -140,8 +144,9 @@ def failure_diagnostic(error):
     if isinstance(error,requests.Timeout):code,message='PROVIDER_TIMEOUT','Ollama timed out; provider metering may be unknown.'
     elif isinstance(error,requests.ConnectionError):code,message='PROVIDER_CONNECTION','The Ollama connection failed; provider metering may be unknown.'
     else:code,message='LABELING_INTERNAL_ERROR','Labeling failed internally; see the recorded exception types.'
-    return dict(code=code,category='provider' if code.startswith('PROVIDER_') else 'internal',message=message,
-                details={},cause_types=chain,transient=getattr(error,'transient',True))
+    provider_error=code.startswith('PROVIDER_')
+    return dict(code=code,category='provider' if provider_error else 'internal',message=message,
+                details={},cause_types=chain,transient=getattr(error,'transient',provider_error))
 
 
 def failure_signature(diagnostic):
@@ -149,10 +154,20 @@ def failure_signature(diagnostic):
     return (diagnostic['code'],tuple(details.get('missing_fields',[])),tuple(details.get('invalid_fields',[])))
 
 
+# The batch assesses each selected dimension once. The first reservation starts
+# that call even when the persisted attempt number carries over from an older batch.
+_CALL_ATTEMPT_SQL = 'ROW_NUMBER() OVER (PARTITION BY r.batch_id,r.dimension,r.side ORDER BY r.request_id)'
+
+
 def cumulative_usage(conn,scope):
     """Known tokens and charged reservations; unknown provider counts stay explicit."""
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute('''SELECT COUNT(*) AS requests,
+        cur.execute(f'''WITH scoped_requests AS (
+            SELECT r.*,{_CALL_ATTEMPT_SQL} AS call_attempt
+            FROM embedding_label_requests r JOIN embedding_label_batches b USING(batch_id)
+            WHERE b.forecast->>'automation_scope'=%s
+            )
+            SELECT COUNT(*) AS requests,
             COALESCE(SUM(r.estimated_cost_usd),0) AS estimated_cost_usd,
             COALESCE(SUM(r.input_tokens),0) AS input_tokens,
             COALESCE(SUM(r.cached_input_tokens),0) AS cached_input_tokens,
@@ -162,9 +177,9 @@ def cumulative_usage(conn,scope):
             COUNT(*) FILTER(WHERE r.cached_input_tokens IS NULL) AS missing_cached_input_counts,
             COUNT(*) FILTER(WHERE r.status='pending') AS pending,
             COUNT(*) FILTER(WHERE r.status='failed') AS failed,
-            COUNT(*) FILTER(WHERE r.attempt>1) AS retries
-            FROM embedding_label_requests r JOIN embedding_label_batches b USING(batch_id)
-            WHERE b.forecast->>'automation_scope'=%s''',(scope,))
+            COUNT(*) FILTER(WHERE r.call_attempt>1) AS retries,
+            COUNT(*) FILTER(WHERE r.call_attempt=1 AND r.attempt>1) AS cross_batch_reassessments
+            FROM scoped_requests r''',(scope,))
         result=dict(cur.fetchone())
     result['estimated_cost_usd']=float(result['estimated_cost_usd'])
     for key in set(result)-{'estimated_cost_usd'}:result[key]=int(result[key])
@@ -207,7 +222,7 @@ class UsageLedger:
                     (self.automation['scope'],self.automation['feature_space_id'],dimension,str(dimension),self.automation['prompts'][str(dimension)]))
                 prior_attempts=cur.fetchone()[0]
                 if prior_attempts>=self.automation['max_attempts']:
-                    raise BudgetExceeded('Automatic per-prompt attempt limit reached across batches')
+                    raise PromptAttemptLimitExceeded('Automatic per-prompt attempt limit reached across batches')
                 attempt=prior_attempts+1
         consumed = self.total_cost()
         if self.budget is not None and Decimal(str(consumed))+Decimal(str(reserved))>Decimal(str(self.budget)):
@@ -265,7 +280,8 @@ class UsageLedger:
 
 def usage_report(conn, batch_id=None):
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute('''SELECT r.* FROM embedding_label_requests r'''+(' WHERE r.batch_id=%s' if batch_id else '')+' ORDER BY request_id',
+        cur.execute(f'''SELECT r.*,{_CALL_ATTEMPT_SQL} AS call_attempt FROM embedding_label_requests r'''
+                    +(' WHERE r.batch_id=%s' if batch_id else '')+' ORDER BY request_id',
                     (batch_id,) if batch_id else ())
         rows = cur.fetchall()
         cur.execute('''SELECT b.* FROM embedding_label_batches b'''+(' WHERE batch_id=%s' if batch_id else '')+' ORDER BY created_at',
@@ -279,14 +295,16 @@ def usage_report(conn, batch_id=None):
     result['failure_codes']=dict(Counter(r['error_code'] for r in rows if r['error_code']))
     def totals(group):
         measured = [r for r in group if r['input_tokens'] is not None and r['output_tokens'] is not None]
+        retries = [r for r in group if r['call_attempt']>1]
         return dict(requests=len(group),pending=sum(r['status']=='pending' for r in group),
-            retries=sum(r['attempt']>1 for r in group),failed=sum(r['status']=='failed' for r in group),
+            retries=len(retries),cross_batch_reassessments=sum(r['call_attempt']==1 and r['attempt']>1 for r in group),
+            failed=sum(r['status']=='failed' for r in group),
             input_tokens=sum(r['input_tokens'] or 0 for r in group),output_tokens=sum(r['output_tokens'] or 0 for r in group),
             cached_input_tokens=sum(r['cached_input_tokens'] or 0 for r in group),
             total_tokens=sum((r['input_tokens'] or 0)+(r['output_tokens'] or 0) for r in group),
-            retry_input_tokens=sum(r['input_tokens'] or 0 for r in group if r['attempt']>1),
-            retry_output_tokens=sum(r['output_tokens'] or 0 for r in group if r['attempt']>1),
-            retry_estimated_cost_usd=float(sum(r['estimated_cost_usd'] for r in group if r['attempt']>1)),
+            retry_input_tokens=sum(r['input_tokens'] or 0 for r in retries),
+            retry_output_tokens=sum(r['output_tokens'] or 0 for r in retries),
+            retry_estimated_cost_usd=float(sum(r['estimated_cost_usd'] for r in retries)),
             missing_input_counts=sum(r['input_tokens'] is None for r in group),
             missing_output_counts=sum(r['output_tokens'] is None for r in group),
             missing_cached_input_counts=sum(r['cached_input_tokens'] is None for r in group),
@@ -299,7 +317,8 @@ def usage_report(conn, batch_id=None):
     result['batch_details'] = [dict(batch_id=b['batch_id'],status=b['status'],model=b['model'],summary=b['summary'],pricing=b['pricing'],
         forecast=b['forecast'],created_at=b['created_at'].isoformat()) for b in batches]
     if batch_id:
-        result['request_details'] = [dict(request_id=r['request_id'],dimension=r['dimension'],side=r['side'],attempt=r['attempt'],
+        result['request_details'] = [dict(request_id=r['request_id'],dimension=r['dimension'],side=r['side'],
+            attempt=r['attempt'],call_attempt=r['call_attempt'],
             status=r['status'],input_tokens=r['input_tokens'],cached_input_tokens=r['cached_input_tokens'],output_tokens=r['output_tokens'],
             estimated_cost_usd=float(r['estimated_cost_usd']),error_code=r['error_code']) for r in rows]
     return result

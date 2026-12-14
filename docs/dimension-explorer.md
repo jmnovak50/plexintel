@@ -2,30 +2,29 @@
 
 Open **Admin → Dimensions & Labels** (`/admin/dimensions`). Every API read and action uses the existing server-side `require_admin` dependency. The register includes unlabeled and unobserved positions. Search returns dimensions, not unique wording; shared wording can match multiple rows. Scope, search, sorting, pagination and drilldown identity live in the URL.
 
-## Install / start
+## Production and local setup
 
-Run these commands **in `/home/jmnovak/projects/plexintel` on the model/pipeline host**, using its existing `.env` database configuration and existing ML environment. No code needs to be pasted into Python files.
+Production serves the explorer from `/opt/plexintel` on Acorn and uses the active predictive configuration in PostgreSQL on Birch. Use the [guarded backend deployment procedure](pipeline-log-recovery.md) for approved releases. The current predictor registers its configuration during publication.
+
+For an isolated legacy installation with a compatible `xgb_model.pkl`, run the following from the local checkout root using that installation's database and Python environment:
 
 ```bash
-cd /home/jmnovak/projects/plexintel
 ./plexenv/bin/python scripts/migrate_dimension_explorer.py
 ./plexenv/bin/python scripts/register_dimension_config.py --model xgb_model.pkl
 cd frontend
-PATH=/opt/homebridge/bin:$PATH npm run build
+npm run build
 cd ..
 ```
 
-The build command includes the Node/npm location verified on this host (`/opt/homebridge/bin`); an existing npm elsewhere on PATH still works.
-
 The first command applies only the additive SQL in `api/db/migrations/`. Normal API/CLI startup also applies those migrations via `api/db/schema.py`. The second reads the trusted local model artifact and the database vector-column widths, verifies contiguous `emb_*` feature names, and records observed configuration metadata. It does **not** train, score, relabel, import CSV history, or associate old SHAP rows with a model. Use `--inspect-only` to inspect metadata without registering it. Registration refuses to reassign an incompatible active configuration; changing embedding models/layouts requires an explicit data migration outside this feature.
 
-For the repository's Docker deployment, run from that same project root:
+For a separate Docker installation, run from that same project root:
 
 ```bash
 docker compose up -d --build backend
 ```
 
-For the documented direct Python deployment, start the backend from that same project root:
+For a local direct Python installation, start the backend from that same project root:
 
 ```bash
 ./plexenv/bin/python -m uvicorn api.main:app --host 0.0.0.0 --port 8489

@@ -257,7 +257,7 @@ def preflight(conn,config):
         cur.execute("SELECT to_regclass('embedding_v2.modality_training_rows')")
         installed=cur.fetchone()[0] is not None
     redirect=urlsplit(config['plex.redirect_uri'])
-    return dict(observed_at=datetime.now(timezone.utc).isoformat(),host='birch',read_only=True,
+    return dict(observed_at=datetime.now(timezone.utc).isoformat(),host=os.uname().nodename,read_only=True,
         ollama_host=config['ollama.host'],ollama_version=version,encoder=asdict(encoder),schema_v2_installed=installed,
         backend_origin=urlunsplit((redirect.scheme,redirect.netloc,'','','')),
         target_counts=dict(media_text=len(scoped['media']),media_poster=len(scoped['media']),watch=len(scoped['events']),

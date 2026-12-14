@@ -7,6 +7,9 @@ authorized single catch-up run. The inspection and Phase 1 results below retain
 their original time-specific context; do not rerun adoption or cutover commands
 against the already published release.
 
+This cutover records the former Birch deployment. See the
+[Acorn production instructions](../AGENTS.md#production) for current operations.
+
 ## Observed deployment — 2026-11-05
 
 The supplied objective describes legacy production. Read-only inspection instead

@@ -1,15 +1,28 @@
 """Fictional responses only; no cloud or private viewing evidence in tests."""
 from contextlib import nullcontext
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import requests
 
 import gpt_utils as gpt
-from api.services import dimension_label_batch as batch
-from api.services.labeling_costs import LabelingError, Pricing, failure_diagnostic, forecast, usage_report
+from api.services import dimension_label_batch as batch, pipeline_labeling as auto
+from api.services.labeling_costs import (LabelingError, Pricing, cumulative_usage, estimate_input,
+                                       failure_diagnostic, forecast, usage_report)
 from tests.test_semantic_labeling import context_fixture, response, sql_db
+
+
+def ollama_payload(value, **metadata):
+    payload=dict(model='gemma4:31b-cloud',done=True,done_reason='stop',response=value,
+                 prompt_eval_count=1000,prompt_eval_cached_count=40,eval_count=250)
+    return payload | metadata
+
+
+def incomplete_payload():
+    payload=response()
+    del payload['coverage_high_percent'],payload['coverage_low_total']
+    return ollama_payload('```json\n'+json.dumps(payload)+'\n```')
 
 
 @pytest.fixture
@@ -20,9 +33,7 @@ def cloud(monkeypatch):
     post=Mock(return_value=mock);monkeypatch.setattr(gpt.requests,'post',post)
     def reply(value,**metadata):
         prompt=metadata.pop('_prompt','fictional HIGH LOW')
-        raw=dict(model='gemma4:31b-cloud',done=True,done_reason='stop',response=value,
-                 prompt_eval_count=1000,eval_count=250)
-        raw.update(metadata);mock.json.return_value=raw
+        mock.json.return_value=ollama_payload(value,**metadata)
         return gpt._call_ollama_for_label_result(prompt,'gemma4:31b-cloud',strict_json=True,on_usage=lambda data:None)
     return reply,post,mock
 
@@ -113,14 +124,50 @@ def test_http_and_incomplete_errors_are_distinct(cloud):
     assert caught.value.code=='HTTP_401' and caught.value.transient is False
 
 
-def test_wrapping_preserves_structural_failure_and_avoids_retries(monkeypatch):
-    error=LabelingError('MISSING_JSON_FIELDS','json_schema','Model response omitted required label fields.',details={'missing_fields':['evidence']})
-    cloud=Mock(side_effect=error);monkeypatch.setattr(gpt,'_call_ollama_for_label_result',cloud)
+@pytest.mark.parametrize('bad_payload,error_code',[
+    (incomplete_payload(),'MISSING_JSON_FIELDS'),
+    (ollama_payload('{"label":'),'INVALID_JSON_SYNTAX'),
+    (ollama_payload(json.dumps(dict(response(),coverage_low_total='four'))),'INVALID_JSON_TYPES'),
+])
+def test_in_call_retry_requires_a_new_valid_response(monkeypatch,cloud,bad_payload,error_code):
+    _,post,http=cloud
+    valid=ollama_payload(json.dumps(response()),eval_count=230)
+    http.json.side_effect=[bad_payload,valid]
+    sleep,before,after=Mock(),Mock(),Mock()
+    monkeypatch.setattr(gpt.time,'sleep',sleep)
+
+    result=gpt.call_llm_for_label_result('fictional',provider='ollama',model='gemma4:31b-cloud',
+        max_output_tokens=1024,before_attempt=before,attempt_callback=after)
+
+    assert result['label']=='workplace rivalries' and result['validation_status']=='valid'
+    assert post.call_count==2 and before.call_args_list==[call(1),call(2)]
+    first_attempt,first_usage,error=after.call_args_list[0].args
+    assert first_attempt==1 and first_usage==bad_payload
+    assert error.code==error_code and error.transient is True
+    assert after.call_args_list[1]==call(2,valid,None)
+    sleep.assert_called_once_with(1.0)
+
+
+@pytest.mark.parametrize('error,code',[
+    (LabelingError('MODEL_NOT_FOUND','configuration','Model unavailable.'),'MODEL_NOT_FOUND'),
+    (ValueError('Invalid labeling Ollama endpoint'),'LABELING_INTERNAL_ERROR'),
+])
+def test_deterministic_call_failure_is_not_retried(monkeypatch,error,code):
+    provider=Mock(side_effect=error)
+    sleep=Mock()
+    monkeypatch.setattr(gpt,'_call_ollama_for_label_result',provider)
+    monkeypatch.setattr(gpt.time,'sleep',sleep)
     with pytest.raises(LabelingError) as caught:
         gpt.call_llm_for_label_result('fictional',provider='ollama',model='gemma4:31b-cloud',max_output_tokens=1024)
-    assert caught.value is error and cloud.call_count==1
+    assert caught.value.code==code and caught.value.transient is False
+    provider.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_transport_diagnostics_do_not_expose_request_details():
     private=requests.ConnectionError('https://private.invalid/?api_key=never-log-this')
-    assert 'never-log-this' not in json.dumps(failure_diagnostic(private))
+    diagnostic=failure_diagnostic(private)
+    assert diagnostic['transient'] and 'never-log-this' not in json.dumps(diagnostic)
 
 
 def test_setup_limit_override_and_conservative_forecast_agree(monkeypatch,cloud):
@@ -136,62 +183,136 @@ def test_setup_limit_override_and_conservative_forecast_agree(monkeypatch,cloud)
     assert high['combined']['high']['cost_usd']>low['combined']['high']['cost_usd']
 
 
-def test_sql_fail_fast_retains_metering_and_leaves_all_failed_dimensions_retryable(sql_db,monkeypatch):
+@pytest.fixture
+def run_batch(sql_db,cloud,monkeypatch):
     conn,_=sql_db;_,_,context=context_fixture()
     monkeypatch.setattr(batch,'current_context',lambda conn:context)
     monkeypatch.setattr(batch,'dimension_review_guard',lambda *a:nullcontext(True))
-    args=batch.parser().parse_args(['--label','--save-label','--label-model','gemma4:31b-cloud'])
-    rows=[dict(dimension=i,side='media',completed=False,abstained=False,prompt=dict(prompt_text='fictional HIGH LOW')) for i in range(25)]
-    def fail(prompt,model,**kw):
-        kw['on_usage'](dict(prompt_eval_count=1000,eval_count=200))
-        raise LabelingError('MISSING_JSON_FIELDS','json_schema','Model response omitted required label fields.',details={'missing_fields':['evidence']})
-    cloud=Mock(side_effect=fail);monkeypatch.setattr(gpt,'_call_ollama_for_label_result',cloud)
-    prediction=batch.workload_forecast(rows,rows,Pricing(),args,{})
-    summary=batch.execute(conn,Mock(context=context),rows,rows,Pricing(),args,prediction)
-    assert summary['failures']==3 and cloud.call_count==3 and summary['unprocessed_dimensions']==list(range(3,25))
+    monkeypatch.setattr(auto,'limits',lambda *a,**kw:dict(budget_usd=1.))
+    monkeypatch.setattr(gpt.time,'sleep',Mock())
+    _,post,http=cloud
+
+    def execute(dimensions, *options, output=None):
+        args=batch.parser().parse_args(['--label','--save-label','--label-model','gemma4:31b-cloud',
+                                       '--max-output-tokens','1024',*options])
+        rows=[dict(dimension=i,side='media',completed=False,abstained=False,
+                   prompt=dict(prompt_text=f'Fictional HIGH LOW for {i}',positive_items=[{}]*6,negative_items=[{}]*4))
+              for i in dimensions]
+        prediction=batch.workload_forecast(rows,rows,Pricing(),args,{})
+        return batch.execute(conn,Mock(context=context),rows,rows,Pricing(),args,prediction,output=output)
+
+    return conn,post,http,execute
+
+
+def test_sql_fail_fast_retains_metering_for_exhausted_dimensions(run_batch):
+    conn,post,http,execute=run_batch
+    http.json.return_value=incomplete_payload()
+    summary=execute(range(25))
+    assert summary['failures']==3 and post.call_count==9 and summary['unprocessed_dimensions']==list(range(3,25))
     with conn.cursor() as cur:
         cur.execute('SELECT status FROM embedding_label_batches');assert cur.fetchone()[0]=='systemic_failure_stopped'
         cur.execute('SELECT COUNT(*) FROM embedding_labels');assert cur.fetchone()[0]==0
         cur.execute('SELECT result FROM embedding_dimension_assessments')
-        assert all(r[0]['error_diagnostics']['details']['missing_fields']==['evidence'] for r in cur.fetchall())
+        persisted=cur.fetchall()
+        assert len(persisted)==3
+        assert all(r[0]['error_diagnostics']['details']['missing_fields']==['coverage_high_percent','coverage_low_total']
+                   for r in persisted)
     usage=usage_report(conn,summary['batch_id'])
-    assert usage['combined']['output_tokens']==600 and usage['failure_codes']=={'MISSING_JSON_FIELDS':3}
-    assert len(batch.choose(rows,args))==25
+    assert usage['combined']['output_tokens']==2250 and usage['failure_codes']=={'MISSING_JSON_FIELDS':9}
+    assert usage['combined']['retries']==6
 
 
-def test_sql_fail_fast_resets_after_valid_response(sql_db,monkeypatch):
-    conn,_=sql_db;_,_,context=context_fixture()
-    monkeypatch.setattr(batch,'current_context',lambda conn:context)
-    monkeypatch.setattr(batch,'dimension_review_guard',lambda *a:nullcontext(True))
-    args=batch.parser().parse_args(['--label','--save-label','--label-model','gemma4:31b-cloud'])
-    rows=[dict(dimension=i,side='media',completed=False,abstained=False,prompt=dict(prompt_text='fictional HIGH LOW')) for i in range(5)]
-    calls=[]
-    def sometimes(prompt,model,**kw):
-        calls.append(True);kw['on_usage'](dict(prompt_eval_count=1000,eval_count=200))
-        if len(calls)!=3:raise LabelingError('INVALID_JSON_SYNTAX','json_syntax','Model response is not one complete JSON value.')
-        return gpt._extract_label_result_from_response(json.dumps(response()))
-    monkeypatch.setattr(gpt,'_call_ollama_for_label_result',sometimes)
-    prediction=batch.workload_forecast(rows,rows,Pricing(),args,{})
-    summary=batch.execute(conn,Mock(context=context),rows,rows,Pricing(),args,prediction)
-    assert summary['successes']==1 and summary['failures']==4 and len(calls)==5
+def test_sql_fail_fast_resets_after_valid_response(run_batch):
+    conn,post,http,execute=run_batch
+    bad=ollama_payload('{"label":')
+    http.json.side_effect=[bad]*6+[ollama_payload(json.dumps(response()))]+[bad]*6
+    summary=execute(range(5))
+    assert summary['successes']==1 and summary['failures']==4 and post.call_count==13
     with conn.cursor() as cur:
         cur.execute('SELECT status FROM embedding_label_batches');assert cur.fetchone()[0]=='completed_with_errors'
 
 
-def test_sql_sample_count_failure_is_classified_after_metering(sql_db,monkeypatch):
-    conn,_=sql_db;_,_,context=context_fixture()
-    monkeypatch.setattr(batch,'current_context',lambda conn:context)
-    monkeypatch.setattr(batch,'dimension_review_guard',lambda *a:nullcontext(True))
-    args=batch.parser().parse_args(['--label','--save-label','--label-model','gemma4:31b-cloud','--fail-fast-threshold','1'])
-    rows=[dict(dimension=0,side='media',completed=False,abstained=False,prompt=dict(prompt_text='fictional HIGH LOW',positive_items=[{}]*6,negative_items=[{}]*4))]
-    def wrong_counts(prompt,model,**kw):
-        kw['on_usage'](dict(prompt_eval_count=1000,eval_count=200))
-        payload=response();payload.update(coverage_high_total=8,coverage_high_percent=75)
-        return gpt._extract_label_result_from_response(json.dumps(payload))
-    monkeypatch.setattr(gpt,'_call_ollama_for_label_result',wrong_counts)
-    prediction=batch.workload_forecast(rows,rows,Pricing(),args,{})
-    summary=batch.execute(conn,Mock(context=context),rows,rows,Pricing(),args,prediction)
+def test_sql_sample_count_failure_is_classified_after_metering(run_batch):
+    conn,post,http,execute=run_batch
+    payload=dict(response(),coverage_high_total=8,coverage_high_percent=75)
+    http.json.return_value=ollama_payload(json.dumps(payload),eval_count=200)
+    summary=execute([0],'--fail-fast-threshold','1')
     assert summary['failures']==1 and summary['abstentions']==0
     usage=usage_report(conn,summary['batch_id'])
     assert usage['failure_codes']=={'LABEL_COVERAGE_MISMATCH':1} and usage['combined']['output_tokens']==200
-    assert len(batch.choose(rows,args))==1
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize('prior_attempts',[0,1,2])
+def test_sql_retry_exhaustion_persists_one_failure_and_continues(run_batch,prior_attempts):
+    conn,post,http,execute=run_batch
+    bad=incomplete_payload()
+    if prior_attempts:
+        http.json.return_value=bad
+        assert execute([0],'--max-attempts',str(prior_attempts))['failures']==1
+        post.reset_mock()
+
+    remaining=3-prior_attempts
+    http.json.side_effect=[bad]*remaining+[ollama_payload(json.dumps(response()))]
+    events=[]
+    summary=execute([0,1],output=events.append)
+
+    assert post.call_count==remaining+1
+    assert summary['status']=='completed_with_errors'
+    assert (summary['assessed'],summary['failures'],summary['successes'],summary['unprocessed'])==(2,1,1,0)
+    with conn.cursor() as cur:
+        cur.execute("""SELECT dimension,outcome,result->>'error_code'
+            FROM embedding_dimension_assessments WHERE result->>'batch_id'=%s ORDER BY assessment_id""",
+            (summary['batch_id'],))
+        assert cur.fetchall()==[(0,'response_error','MISSING_JSON_FIELDS'),(1,'inserted_missing_label',None)]
+
+    usage=usage_report(conn,summary['batch_id'])
+    attempts=usage['request_details']
+    assert [(r['attempt'],r['call_attempt']) for r in attempts]==[(prior_attempts+i,i) for i in range(1,remaining+1)]+[(1,1)]
+    assert summary['usage']==usage['combined']
+    assert usage['combined']['retries']==remaining-1
+    assert usage['combined']['cross_batch_reassessments']==int(prior_attempts>0)
+    assert usage['combined']['retry_input_tokens']==1000*(remaining-1)
+    assert usage['combined']['retry_output_tokens']==250*(remaining-1)
+    assert usage['combined']['retry_estimated_cost_usd']==pytest.approx(sum(r['estimated_cost_usd'] for r in attempts[1:remaining]))
+    for event_name in ('request_started','request_finished'):
+        assert [(e['request_id'],e['call_attempt']) for e in events if e.get('event')==event_name]==[
+            (r['request_id'],r['call_attempt']) for r in attempts]
+    cumulative=cumulative_usage(conn,auto.SCOPE)
+    assert cumulative['requests']==4 and cumulative['retries']==(1 if prior_attempts else 2)
+    assert cumulative['cross_batch_reassessments']==int(prior_attempts>0)
+
+
+def test_sql_retry_can_recover_and_save_one_label(run_batch):
+    conn,post,http,execute=run_batch
+    http.json.side_effect=[incomplete_payload(),ollama_payload(json.dumps(response()),eval_count=230)]
+    summary=execute([0])
+    assert summary['status']=='completed' and summary['successes']==1 and summary['failures']==0
+    usage=usage_report(conn,summary['batch_id'])
+    assert [r['status'] for r in usage['request_details']]==['failed','succeeded']
+    assert usage['combined']['retries']==1 and usage['combined']['retry_output_tokens']==230
+    with conn.cursor() as cur:
+        cur.execute('SELECT outcome,saved FROM embedding_dimension_assessments')
+        assert cur.fetchall()==[('inserted_missing_label',True)]
+
+
+@pytest.mark.parametrize('global_cap',[False,True])
+def test_sql_budget_stops_retry_before_another_request(run_batch,monkeypatch,global_cap):
+    conn,post,http,execute=run_batch
+    http.json.return_value=incomplete_payload()
+    input_reservation=estimate_input(gpt.SYSTEM_PROMPT,'Fictional HIGH LOW for 0')['high']
+    one_reservation=Pricing().cost(input_reservation,1024)
+    budget=one_reservation*1.5
+    if global_cap:
+        monkeypatch.setattr(auto,'limits',lambda *a,**kw:dict(budget_usd=budget))
+        summary=execute([0,1])
+        assert 'Cumulative labeling financial allowance' in summary['stop_reason']
+    else:
+        summary=execute([0,1],'--budget-usd',str(budget))
+        assert 'Budget would be exceeded' in summary['stop_reason']
+    post.assert_called_once()
+    assert summary['status']=='budget_stopped' and summary['unprocessed']==2
+    usage=usage_report(conn,summary['batch_id'])
+    assert usage['requests']==1 and usage['combined']['retries']==0
+    assert usage['combined']['estimated_cost_usd']==pytest.approx(one_reservation)
+    assert usage['failure_codes']=={'MISSING_JSON_FIELDS':1}

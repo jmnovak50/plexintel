@@ -22,7 +22,7 @@ Requires Open WebUI **v0.9.6+** for MCP custom-header template expansion.
 
 ## Prerequisites
 
-On the Raspberry Pi running PlexIntel:
+On Acorn, from `/opt/plexintel`:
 
 ```env
 MCP_ENABLED=true
@@ -122,5 +122,5 @@ forwarded email headers do not authorize REST. Configure its SecretStr
 PLEXINTEL_API_TOKEN valve or owner-only PLEXINTEL_API_TOKEN_FILE before deploying
 REST enforcement. Cross-user workflows require an explicitly approved service
 read_all delegation; ordinary OAuth tokens remain limited to their mapped user.
-See the [Birch deployment runbook](watch-history-playback.md) for setup, rollout
+See the [Acorn deployment runbook](watch-history-playback.md#acorn-deployment-runbook) for setup, rollout
 order and verification. No existing MCP tool names or inputs change.

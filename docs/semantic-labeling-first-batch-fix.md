@@ -1,5 +1,8 @@
 # First semantic labeling batch failure — November 8, 2026
 
+This incident and its commands describe the former Birch deployment. For current
+operation, see [Semantic dimension labeling](semantic-dimension-labeling.md).
+
 Batch `02ffcd06-acb4-4e84-9be8-a2d9450a4065` received 25 metered replies but
 saved no labels. Its original request/assessment records are preserved unchanged:
 64,603 input tokens, 10,752 cached input tokens, 5,921 output tokens, no retries,
@@ -126,7 +129,7 @@ checks offline as an abstention. No second cloud request was made.
 
 ## Deployment verification
 
-The fix is deployed through `plexintel-backend.service` on birch. Authenticated
+The fix was deployed through `plexintel-backend.service` on Birch in November 2026. Authenticated
 status, Setup, Dimension Explorer, recommendations and the public application
 returned 200; anonymous admin access remained 401. Setup exposes the existing
 `gemma4:31b-cloud` model and the 1,024-token response limit. All ten protected

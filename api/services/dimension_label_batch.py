@@ -269,11 +269,11 @@ def execute(conn, evidence, eligible, selected, pricing, args, prediction, *, ou
                     started.append(ledger.start(dimension,row['side'],attempt,row['prompt']['prompt_text'],gpt.SYSTEM_PROMPT,
                         args.max_output_tokens,observations.get(row['side'],{}).get('input_ratio',1.0)))
                     notify(dict(event='request_started',batch_id=batch_id,dimension=dimension,side=row['side'],
-                        request_id=started[-1],usage=usage_report(conn,batch_id)['combined']))
+                        request_id=started[-1],call_attempt=attempt,usage=usage_report(conn,batch_id)['combined']))
                 def finish(attempt,usage,error):
                     ledger.finish(started[-1],usage,error)
                     notify(dict(event='request_finished',batch_id=batch_id,dimension=dimension,side=row['side'],
-                        usage=usage_report(conn,batch_id)['combined']))
+                        request_id=started[-1],call_attempt=attempt,usage=usage_report(conn,batch_id)['combined']))
                 try:
                     result = gpt.call_llm_for_label_result(row['prompt']['prompt_text'],provider='ollama',model=args.label_model,
                         dimension_mode=row['side'],max_retries=args.max_attempts,max_output_tokens=args.max_output_tokens,

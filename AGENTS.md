@@ -7,6 +7,13 @@
 - `/tmp` is appropriate for source backups, isolated test data, and scratch execution directories.
 - Clearly distinguish uncommitted changes, local commits, pushed branches, merges, and deployments when reporting status. A local commit does not make a change available on GitHub.
 
+## Production
+
+- Acorn is the production application and predictive processing host. It is a Debian 13 x86-64 TrueNAS system container on Habanero at `192.168.1.199`. Work from `/opt/plexintel` for production operations. Habanero's persistent application storage at `/mnt/p2/ops/plexintel/prod` is bind-mounted at `/opt/plexintel` in Acorn.
+- Production PostgreSQL remains on Birch. Production Ollama and embedding inference run on Habanero.
+- Retain the former Birch application deployment for rollback only. Keep it inactive during normal production operations. Acorn is the sole production predictive runtime and scheduler owner. Preserve its current schedule during routine deployments.
+- Use the existing [guarded backend restart procedure](docs/pipeline-log-recovery.md) on Acorn when an approved deployment needs a restart.
+
 ## Generated artifacts and private data
 
 - Put temporary test logs, fixtures, reports, and scratch artifacts in a task-specific directory under `/tmp`, such as `/tmp/plexintel-<task>-<date>/`.

@@ -1,10 +1,10 @@
 # OpenWebUI Sora Tool Setup
 
-PlexIntel should store generated Sora MP4 files locally on the Raspberry Pi. OpenWebUI on the NAS should only call PlexIntel and stream the returned `stream_url`.
+PlexIntel serves generated Sora MP4 files from Acorn using its configured storage root. OpenWebUI on the NAS calls PlexIntel and streams the returned `stream_url` over HTTP.
 
 ## Prerequisites
 
-On the Raspberry Pi running PlexIntel:
+On Acorn, use the existing settings in `/opt/plexintel/.env`. The variables below show the available configuration:
 
 ```env
 OPENAI_API_KEY=...

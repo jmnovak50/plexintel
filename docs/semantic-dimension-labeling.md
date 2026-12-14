@@ -229,12 +229,12 @@ drops isolated test schemas. Run `tests/test_labeling_policy.py` alongside the
 labeling/settings suites. No real cloud request, production write, commit,
 deployment, receipt registration or scheduling change was performed.
 
-## Operator commands on birch
+## Operator commands on Acorn
 
-Run from the production checkout with its existing model-host environment:
+Run from the production checkout with its existing environment:
 
 ```bash
-cd /home/jmnovak/projects/plexintel
+cd /opt/plexintel
 ```
 
 Export the accumulated current-generation results without inference or database
@@ -449,15 +449,24 @@ Direct `https://ollama.com` uses the optional secret `ollama.api_key` /
 the direct API’s registered model name. Credentials are neither logged nor
 committed. Requests do not follow redirects.
 
-Connect timeout is 10 seconds; response timeout uses the existing
-`ollama.timeout_s` setting. Transient connection/server/rate-limit failures have
-bounded retries; permanent HTTP errors and invalid structured responses do not
-repeatedly consume inference. Failed dimensions do not stop subsequent work.
+Connect timeout is 10 seconds and the response timeout uses the existing
+`ollama.timeout_s` setting. Transient connection, server and rate-limit failures
+and recoverable model-generated JSON errors use the same bounded retry loop.
+Strict validation applies to every response. Permanent HTTP and configuration
+errors end the call. Exhaustion records the dimension failure, subject to the
+existing batch budget and repeated-identical-failure stop.
+
+Usage reports count in-call retries from the second request onward for each
+dimension within a batch. The request's `attempt` remains the lifetime number
+for the same feature space, dimension and prompt. `call_attempt` shows its
+position in the call, and `cross_batch_reassessments` counts first requests
+that reuse a prompt from an earlier batch. Retained receipts preserve their
+original counters.
 
 The additive `005_semantic_dimension_labeling.sql` migration adds label
-provenance and the batch/request usage ledger. Deployment uses the existing
-direct-host `plexintel-backend.service` and rebuilt frontend assets. The Docker
-distribution image remains separate; no container is deployed on birch.
+provenance and the batch/request usage ledger. Deploy reviewed source to the
+existing `plexintel-backend.service` on Acorn using the
+[production deployment instructions](../AGENTS.md#production).
 
 The Concept Discovery worktree, private experiment data, packets and local
 branch were explicitly retired. No remote research branch existed and no

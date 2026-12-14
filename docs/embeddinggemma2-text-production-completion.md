@@ -2,11 +2,12 @@
 
 ## Execution status
 
-Phase 2 physical publication, Phase 3 retirement and the separately authorized
-single catch-up run have completed and passed physical-production and live API
-verification. Recurring scheduling remains paused. This is an execution record; implementation
-and manual commands are documented in
-[the cutover runbook](embeddinggemma2-text-production-cutover.md).
+On November 5, 2026, Phase 2 physical publication, Phase 3 retirement and the separately authorized
+single catch-up run completed and passed physical-production and live API
+verification. Recurring scheduling was paused for that cutover. This is a Birch-era
+execution record. The [historical cutover runbook](embeddinggemma2-text-production-cutover.md)
+preserves the manual commands. Use the [Acorn production instructions](../AGENTS.md#production)
+for current operations.
 
 ## Published architecture
 

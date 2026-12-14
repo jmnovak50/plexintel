@@ -10,11 +10,14 @@
 
 ## 1. Historical preflight assessment and approval boundaries
 
+This October rollout and its commands describe the former Birch application
+deployment. For current production application operations, use [Acorn](../AGENTS.md#production).
+
 **CONDITIONAL GO for separately authorizing Gate A.** The implementation reflects the completed readiness remediation; no unrelated code changes are required. Production currently has **verified V1**, so the remaining production migration is **002 only**. Do not rerun 001 or execute discovery against the current V1 database.
 
 This assignment performed read-only production inspection and two non-discovery Seerr GETs. It did **not** apply migrations, write production records, run discovery/preview, change configuration/privileges, restart services, run models/acquisition, schedule jobs, commit or deploy. **Stop here pending explicit Gate A authorization.** Each later gate requires its own approval; Gate A cannot authorize Gate B.
 
-Evidence: `/home/jmnovak/projects/plexintel/artifacts/seerr-exploration/2026-10-28-rollout-preflight/` (owner-only). The prepared helpers in that directory are runbook artifacts, not application code, startup hooks or installed jobs. Their mutation mode has **not** been used with a live production connection; an offline commit-loss simulation used mocked database calls only. All commands below run under Bash on **birch**, from the repository root, using `plexenv`; Docker is not involved.
+Evidence: `/home/jmnovak/projects/plexintel/artifacts/seerr-exploration/2026-10-28-rollout-preflight/` (owner-only). The prepared helpers in that directory are runbook artifacts, not application code, startup hooks or installed jobs. Their mutation mode was tested with mocked database calls. The preserved commands used Bash and `plexenv` in the former Birch checkout.
 
 | Gate | Readiness | What approval would authorize |
 | --- | --- | --- |
@@ -24,7 +27,7 @@ Evidence: `/home/jmnovak/projects/plexintel/artifacts/seerr-exploration/2026-10-
 | C | Needs B review and separate approval | One idempotency execution; separately bounded wider coverage |
 | D | Deferred; not authorized | Future schedule design/registration only after operational review |
 
-## 2. Verified production environment
+## 2. Verified October 2026 environment
 
 Observed **October 28, 2026 at approximately 20:29 CDT**; recheck transient facts before execution.
 

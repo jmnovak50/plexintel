@@ -1195,9 +1195,11 @@ def _parse_strict_label_json(raw):
     except (ValueError,TypeError) as exc:
         details={'response_envelope':envelope}
         if isinstance(exc,json.JSONDecodeError):details.update(json_line=exc.lineno,json_column=exc.colno)
-        raise LabelingError('INVALID_JSON_SYNTAX','json_syntax','Model response is not one complete JSON value.',details=details) from exc
+        raise LabelingError('INVALID_JSON_SYNTAX','json_syntax','Model response is not one complete JSON value.',
+                            details=details,transient=True) from exc
     if not isinstance(candidate,dict):
-        raise LabelingError('INVALID_JSON_TYPES','json_schema','Label JSON must be an object.',details={'invalid_fields':['root'],'response_envelope':envelope})
+        raise LabelingError('INVALID_JSON_TYPES','json_schema','Label JSON must be an object.',
+                            details={'invalid_fields':['root'],'response_envelope':envelope},transient=True)
     normalized=[]
     # These aliases were already accepted by the original label parser. Never
     # infer a missing value; conflicting aliases are invalid rather than guessed.
@@ -1205,13 +1207,15 @@ def _parse_strict_label_json(raw):
     for target,alias in aliases.items():
         if alias not in candidate:continue
         if target in candidate and candidate[target]!=candidate[alias]:
-            raise LabelingError('INVALID_JSON_FIELDS','json_schema','Conflicting label JSON fields.',details={'invalid_fields':[target]})
+            raise LabelingError('INVALID_JSON_FIELDS','json_schema','Conflicting label JSON fields.',
+                                details={'invalid_fields':[target]},transient=True)
         if target not in candidate:candidate[target]=candidate[alias];normalized.append(target)
     required={'label','label_confidence','proposed_label_type','coverage_high_count','coverage_high_total',
               'coverage_high_percent','coverage_low_overlap_count','coverage_low_total','coverage_low_overlap_percent','explanation','evidence'}
     missing=sorted(required-set(candidate))
     if missing:
-        raise LabelingError('MISSING_JSON_FIELDS','json_schema','Model response omitted required label fields.',details={'missing_fields':missing,'response_envelope':envelope})
+        raise LabelingError('MISSING_JSON_FIELDS','json_schema','Model response omitted required label fields.',
+                            details={'missing_fields':missing,'response_envelope':envelope},transient=True)
     invalid=[]
     for name in ('label','explanation'):
         if not isinstance(candidate[name],str):invalid.append(name)
@@ -1237,7 +1241,7 @@ def _parse_strict_label_json(raw):
         if type(value) not in (int,float) or not 0<=value<=100:invalid.append(name)
     if invalid:
         raise LabelingError('INVALID_JSON_TYPES','json_schema','Label JSON has invalid field types, enum values or ranges.',
-                            details={'invalid_fields':sorted(set(invalid)),'response_envelope':envelope})
+                            details={'invalid_fields':sorted(set(invalid)),'response_envelope':envelope},transient=True)
     return candidate,dict(response_envelope=envelope,normalized_fields=sorted(normalized))
 
 
@@ -1269,7 +1273,7 @@ def _parse_ollama_label_response(raw, prompt, dimension_mode):
             return matching[0],dict(response_envelope='multiple_json_fences_consistent_abstention',
                 json_documents=len(results),coverage_matched_documents=1,usable_label_recovered=False)
         raise LabelingError('MULTIPLE_JSON_OBJECTS','json_schema','Model returned multiple label answers; no answer was selected.',
-                            details={'json_documents':len(results)}) from original
+                            details={'json_documents':len(results)},transient=True) from original
 
 
 def _call_ollama_for_label_result(prompt_text: str, model: str, dimension_mode: str = "media",
@@ -1342,18 +1346,27 @@ def call_llm_for_label_result(
     before_attempt=None,
     attempt_callback=None,
 ) -> dict:
+    from api.services.labeling_costs import LabelingError, PromptAttemptLimitExceeded, failure_diagnostic
     _require_media_labeling(dimension_mode)
     resolved_provider, resolved_model = resolve_label_backend(provider, model)
+    strict_ollama = resolved_provider == "ollama" and (max_output_tokens is not None or attempt_callback is not None)
     last_error = None
 
     for attempt in range(1, max_retries + 1):
         usage = {}
         if before_attempt:
-            before_attempt(attempt)
+            try:
+                before_attempt(attempt)
+            except PromptAttemptLimitExceeded:
+                if last_error is None:
+                    raise
+                # Earlier batches can leave fewer slots than the in-call limit.
+                # Keep the last recorded provider outcome for this dimension.
+                break
         try:
             if resolved_provider == "openai":
                 result = _call_openai_for_label_result(prompt_text, resolved_model, dimension_mode=dimension_mode)
-            elif max_output_tokens is not None or attempt_callback is not None:
+            elif strict_ollama:
                 result = _call_ollama_for_label_result(prompt_text,resolved_model,dimension_mode=dimension_mode,
                     max_output_tokens=label_output_limit(max_output_tokens),on_usage=lambda data:usage.update(data),strict_json=True)
             else:
@@ -1362,7 +1375,8 @@ def call_llm_for_label_result(
             last_error = exc
             if attempt_callback:
                 attempt_callback(attempt,usage,exc)
-            if attempt == max_retries or getattr(exc,'transient',True) is False:
+            transient = failure_diagnostic(exc)['transient'] if strict_ollama else getattr(exc,'transient',True)
+            if attempt == max_retries or transient is False:
                 break
             time.sleep(retry_delay_s * attempt)
         else:
@@ -1370,7 +1384,6 @@ def call_llm_for_label_result(
                 attempt_callback(attempt,usage,None)
             return result
 
-    from api.services.labeling_costs import LabelingError,failure_diagnostic
     if isinstance(last_error,LabelingError):raise last_error
     diagnostic=failure_diagnostic(last_error)
     raise LabelingError(diagnostic['code'],diagnostic['category'],diagnostic['message'],

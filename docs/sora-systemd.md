@@ -1,11 +1,10 @@
 # PlexIntel Sora Cleanup Timer
 
-Use a systemd timer to remove temporary Sora MP4 files instead of running an in-process scheduler.
+This optional systemd timer removes temporary Sora MP4 files. Use Acorn for a production installation.
 
-Store generated MP4s on the Raspberry Pi where PlexIntel runs. OpenWebUI on the NAS should stream
-the returned URL over HTTP instead of reading these files from disk.
+OpenWebUI on the NAS streams the returned URL from PlexIntel over HTTP.
 
-Use this PlexIntel `.env` value:
+Read the existing storage and retention settings from `/opt/plexintel/.env`. The values below illustrate the available settings:
 
 ```env
 SORA_STORAGE_ROOT=/home/jmnovak/.sora
@@ -21,9 +20,9 @@ Description=Clean up old PlexIntel Sora video files
 [Service]
 Type=oneshot
 User=jmnovak
-WorkingDirectory=/home/jmnovak/projects/plexintel
-EnvironmentFile=/home/jmnovak/projects/plexintel/.env
-ExecStart=/home/jmnovak/projects/plexintel/plexenv/bin/python -m api.scripts.cleanup_sora_files
+WorkingDirectory=/opt/plexintel
+EnvironmentFile=/opt/plexintel/.env
+ExecStart=/opt/plexintel/plexenv/bin/python -m api.scripts.cleanup_sora_files
 ```
 
 `/etc/systemd/system/plexintel-sora-cleanup.timer`
@@ -41,7 +40,7 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Enable it with:
+If a separate rollout authorizes this optional timer, enable it with:
 
 ```bash
 sudo systemctl daemon-reload
