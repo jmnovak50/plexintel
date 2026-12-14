@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -57,17 +58,23 @@ def resolve_tautulli_config(
     base_url: Any = None,
     api_key: Any = None,
     overrides: dict[str, Any] | None = None,
+    settings: Mapping[str, Any] | None = None,
 ) -> TautulliConfig:
+    def get_setting(key: str) -> Any:
+        if settings is not None:
+            return settings[key]
+        return get_setting_value(key, overrides=overrides)
+
     configured_api_url = api_url
     configured_base_url = base_url
     configured_api_key = api_key
 
     if configured_api_url is None and configured_base_url is None:
-        configured_api_url = get_setting_value("tautulli.api_url", overrides=overrides)
+        configured_api_url = get_setting("tautulli.api_url")
     if configured_base_url is None:
-        configured_base_url = get_setting_value("tautulli.base_url", overrides=overrides)
+        configured_base_url = get_setting("tautulli.base_url")
     if configured_api_key is None:
-        configured_api_key = get_setting_value("tautulli.api_key", overrides=overrides)
+        configured_api_key = get_setting("tautulli.api_key")
 
     normalized_api_url = normalize_tautulli_api_url(
         api_url=configured_api_url,
@@ -102,6 +109,7 @@ def tautulli_request(
     config: TautulliConfig | None = None,
     timeout: float = 30,
     require_data: bool = True,
+    get: Callable[..., requests.Response] | None = None,
 ) -> Any:
     cfg = config or resolve_tautulli_config()
     request_params = dict(params or {})
@@ -109,7 +117,8 @@ def tautulli_request(
     request_params["apikey"] = cfg.api_key
 
     try:
-        response = requests.get(cfg.api_url, params=request_params, timeout=timeout)
+        request_get = requests.get if get is None else get
+        response = request_get(cfg.api_url, params=request_params, timeout=timeout)
     except requests.Timeout as exc:
         raise TautulliApiError(f"Tautulli command '{command}' timed out") from exc
     except requests.RequestException as exc:

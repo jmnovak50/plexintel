@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import requests
@@ -8,13 +9,21 @@ from api.db.connection import connect_db
 from api.services.app_settings import get_setting_value
 
 
-def fetch_tautulli_users() -> list[dict[str, Any]]:
-    api_url = get_setting_value("tautulli.api_url")
-    api_key = get_setting_value("tautulli.api_key")
+def fetch_tautulli_users(
+    *,
+    api_settings: tuple[str | None, str | None] | None = None,
+    get: Callable[..., requests.Response] | None = None,
+) -> list[dict[str, Any]]:
+    if api_settings is None:
+        api_url = get_setting_value("tautulli.api_url")
+        api_key = get_setting_value("tautulli.api_key")
+    else:
+        api_url, api_key = api_settings
     if not api_url or not api_key:
         return []
 
-    response = requests.get(
+    request_get = requests.get if get is None else get
+    response = request_get(
         api_url,
         params={"apikey": api_key, "cmd": "get_users"},
         timeout=30,
@@ -35,13 +44,15 @@ def fetch_tautulli_users() -> list[dict[str, Any]]:
     return users if isinstance(users, list) else []
 
 
-def sync_users_from_tautulli(conn=None, cursor=None) -> dict[str, int]:
+def sync_users_from_tautulli(
+    conn=None, cursor=None, *, fetch_users: Callable[[], list[dict[str, Any]]] | None = None,
+) -> dict[str, int]:
     owns_connection = conn is None or cursor is None
     if owns_connection:
         conn = connect_db()
         cursor = conn.cursor()
 
-    users = fetch_tautulli_users()
+    users = (fetch_tautulli_users if fetch_users is None else fetch_users)()
     inserted = 0
     updated = 0
 

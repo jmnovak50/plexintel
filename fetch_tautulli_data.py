@@ -7,15 +7,17 @@ import argparse
 import sys
 import pandas as pd
 from datetime import datetime
+from contextvars import ContextVar
+from functools import cached_property
 from pgvector.psycopg2 import register_vector
 from pgvector import Vector
 # Ollama embedding client (NAS-hosted EmbeddingGemma)
 from ollama_embeddings import embed_texts
 from api.db.connection import connect_db
-from api.services.app_settings import get_setting_value
+from api.services.app_settings import get_setting_value, resolve_settings
 from api.services.tautulli_api import (
     TautulliApiError,
-    delete_tautulli_cache,
+    resolve_tautulli_config,
     tautulli_request,
 )
 from api.services.user_sync_service import (
@@ -50,13 +52,52 @@ def get_tautulli_api_key() -> str | None:
 def get_tautulli_base_url() -> str | None:
     return get_setting_value("tautulli.base_url")
 
+
+class _CollectorTautulli:
+    def __init__(self, session):
+        self.session = session
+
+    @cached_property
+    def settings(self):
+        keys = ("tautulli.api_url", "tautulli.base_url", "tautulli.api_key")
+        return {key: setting.value for key, setting in resolve_settings(keys=keys).items()}
+
+    @cached_property
+    def config(self):
+        return resolve_tautulli_config(settings=self.settings)
+
+    def get(self, url, **kwargs):
+        # The standalone requests used a fresh cookie jar per API call.
+        self.session.cookies.clear()
+        return self.session.get(url, **kwargs)
+
+    def fetch_users(self):
+        # User sync historically uses the configured API URL as provided.
+        settings = self.settings
+        return fetch_tautulli_users_for_sync(
+            api_settings=(settings["tautulli.api_url"], settings["tautulli.api_key"]), get=self.get,
+        )
+
+
+_COLLECTOR_TAUTULLI = ContextVar("collector_tautulli", default=None)
+
+
+def _collector_request(endpoint, *, params=None, require_data=True):
+    client = _COLLECTOR_TAUTULLI.get()
+    if client is None:
+        return tautulli_request(endpoint, params=params, timeout=30, require_data=require_data)
+    return tautulli_request(
+        endpoint, params=params, config=client.config, timeout=30, require_data=require_data, get=client.get,
+    )
+
+
 def clear_tautulli_cache():
     """
     Clear Tautulli's metadata cache so new/changed items show up.
     Uses the same TAUTULLI_URL and TAUTULLI_API_KEY as the rest of the script.
     """
     try:
-        delete_tautulli_cache(timeout=30)
+        _collector_request("delete_cache", require_data=False)
         print("✅ Cleared Tautulli cache via delete_cache")
     except Exception as e:
         print(f"❌ ERROR clearing Tautulli cache: {e}")
@@ -64,12 +105,7 @@ def clear_tautulli_cache():
 # ✅ Fetch data from Tautulli API
 def fetch_tautulli_data(endpoint, params=None):
     try:
-        return tautulli_request(
-            endpoint,
-            params=dict(params or {}),
-            timeout=30,
-            require_data=True,
-        )
+        return _collector_request(endpoint, params=params)
     except TautulliApiError:
         print("Tautulli API request failed; no source payload logged")
         return {}
@@ -83,7 +119,10 @@ def fetch_tautulli_users():
 
 
 def sync_users_from_tautulli(conn, cursor):
-    result = sync_users_from_tautulli_for_contacts(conn=conn, cursor=cursor)
+    client = _COLLECTOR_TAUTULLI.get()
+    result = sync_users_from_tautulli_for_contacts(
+        conn=conn, cursor=cursor, fetch_users=None if client is None else client.fetch_users,
+    )
     print(
         "✅ User sync complete. "
         f"Inserted {result['inserted']} new user(s), updated {result['updated']} existing user(s)."
@@ -370,7 +409,12 @@ def run_incremental_load(*, embed=True, dry_run=False):
         from api.predictive.retired import assert_legacy_allowed
         assert_legacy_allowed()
     from api.services.metadata_collection import run
-    return run(sys.modules[__name__], mode="incremental", dry_run=dry_run)
+    with requests.Session() as session:
+        token = _COLLECTOR_TAUTULLI.set(_CollectorTautulli(session))
+        try:
+            return run(sys.modules[__name__], mode="incremental", dry_run=dry_run)
+        finally:
+            _COLLECTOR_TAUTULLI.reset(token)
 
 
 def backfill_missing_header_records(conn, cursor, *, dry_run=False):

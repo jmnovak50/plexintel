@@ -1,6 +1,8 @@
 """Existing importer orchestration with explicit coverage and transaction outcomes."""
+from contextlib import contextmanager
 from functools import cache
 import json
+from time import monotonic
 import psycopg2
 from uuid import uuid4
 from . import metadata_ingestion as metadata
@@ -289,27 +291,47 @@ def run(adapter, *, mode, dry_run=False):
     adapter._METADATA_CACHE.clear(); adapter._METADATA_DRY_RUN = dry_run
     conn=None
     result = dict(mode=mode,dry_run=dry_run,coverage='incomplete',metadata=_stats(),users='not_run',history='not_run')
-    try:
-        if hasattr(adapter, 'connect_to_db'):
-            conn, initial_cursor = adapter.connect_to_db()
-            if initial_cursor is not None: initial_cursor.close()
-            if conn is None: raise RuntimeError('Source database connection unavailable')
-        else:
-            conn = adapter.connect_db()
-        # Legacy vector registration performs read queries on this fresh
-        # connection. Finish that transaction before selecting preview mode.
-        conn.rollback()
-        conn.set_session(readonly=dry_run)
-        with conn.cursor() as cur:
-            if not dry_run: metadata.require_schema(cur)
-        conn.rollback()
-        if not dry_run and mode == 'incremental': adapter.clear_tautulli_cache()
+    started = monotonic()
+    timings = result['timings_seconds'] = {}
+
+    @contextmanager
+    def timed(operation):
+        print(f'Collector operation started: {operation}', flush=True)
+        start = monotonic()
         try:
-            inventory = discover(adapter)
-            with conn.cursor() as cur: inventory += missing_headers(cur)
-            conn.rollback(); result['coverage']='complete'
-            result['metadata'] = ingest_keys(adapter, conn, inventory, dry_run=dry_run)
-            if mode=='incremental': result['guid_completion']=repair_guids(adapter,conn,dry_run=dry_run,inventory=inventory)
+            yield
+        finally:
+            seconds = timings[operation] = round(monotonic() - start, 3)
+            print(f'Collector operation elapsed: {operation} {seconds:.3f}s', flush=True)
+
+    try:
+        with timed('database_setup'):
+            if hasattr(adapter, 'connect_to_db'):
+                conn, initial_cursor = adapter.connect_to_db()
+                if initial_cursor is not None: initial_cursor.close()
+                if conn is None: raise RuntimeError('Source database connection unavailable')
+            else:
+                conn = adapter.connect_db()
+            # Finish the connection's initial vector type lookup transaction before
+            # selecting preview mode.
+            conn.rollback()
+            conn.set_session(readonly=dry_run)
+            with conn.cursor() as cur:
+                if not dry_run: metadata.require_schema(cur)
+            conn.rollback()
+        if not dry_run and mode == 'incremental':
+            with timed('cache_refresh'):
+                adapter.clear_tautulli_cache()
+        try:
+            with timed('inventory_discovery'):
+                inventory = discover(adapter)
+                with conn.cursor() as cur: inventory += missing_headers(cur)
+                conn.rollback(); result['coverage']='complete'
+            with timed('metadata_acceptance'):
+                result['metadata'] = ingest_keys(adapter, conn, inventory, dry_run=dry_run)
+            if mode == 'incremental':
+                with timed('guid_completion'):
+                    result['guid_completion'] = repair_guids(adapter, conn, dry_run=dry_run, inventory=inventory)
         except metadata.CommitUncertain as exc:
             try: conn.rollback()
             except Exception: pass
@@ -323,18 +345,20 @@ def run(adapter, *, mode, dry_run=False):
                 result['discovery_error']=exc.context
         if not dry_run and mode != 'recover':
             try:
-                with conn.cursor() as cur: adapter.sync_users_from_tautulli(conn,cur)
-                conn.commit(); result['users']='committed'
+                with timed('user_sync'):
+                    with conn.cursor() as cur: adapter.sync_users_from_tautulli(conn,cur)
+                    conn.commit(); result['users']='committed'
             except Exception:
                 conn.rollback(); result['users']='failed'
             try:
-                if mode=='full':
-                    rows=adapter.get_watch_history()
-                    with conn.cursor() as cur: adapter.store_watch_history(conn,cur,rows,source_grouping=1)
-                    conn.commit();ok=True
-                else:
-                    with conn.cursor() as cur: ok=adapter.sync_new_watch_history(conn,cur)
-                result['history']='committed' if ok else 'failed'
+                with timed('watch_history'):
+                    if mode=='full':
+                        rows=adapter.get_watch_history()
+                        with conn.cursor() as cur: adapter.store_watch_history(conn,cur,rows,source_grouping=1)
+                        conn.commit();ok=True
+                    else:
+                        with conn.cursor() as cur: ok=adapter.sync_new_watch_history(conn,cur)
+                    result['history']='committed' if ok else 'failed'
             except Exception:
                 conn.rollback(); result['history']='failed'
         result['ok'] = result['coverage']=='complete' and result['metadata']['failed']==0 and result.get('guid_completion',{}).get('failed',0)==0 and result['users']!='failed' and result['history']!='failed'
@@ -344,6 +368,7 @@ def run(adapter, *, mode, dry_run=False):
         if result['metadata']['deferred']:
             print(f"⚠️ {result['metadata']['deferred']} new title(s) deferred for incomplete source metadata; "
                   'left unaccepted for retry during normal ingestion. See metadata_acceptance events for keys and reasons.',flush=True)
+        timings['total'] = round(monotonic() - started, 3)
         print('Metadata ingestion metrics: ' + json.dumps(result,sort_keys=True),flush=True)
         if not result['ok']: raise metadata.MetadataError('metadata_collection_incomplete')
         return result

@@ -94,9 +94,62 @@ class TautulliWatchReconciliationTests(unittest.TestCase):
              patch.object(metadata_collection, 'missing_headers', return_value=[]), \
              patch.object(metadata_collection, 'ingest_keys', return_value=metadata_collection._stats()), \
              patch.object(metadata_collection, 'repair_guids', return_value={'failed': 0}):
-            tautulli_sync.run_incremental_load()
+            result = tautulli_sync.run_incremental_load()
         self.assertLess(events.index('clear_cache'), events.index('library_1'))
         conn.close.assert_called_once()
+        self.assertEqual(set(result['timings_seconds']), {
+            'database_setup', 'cache_refresh', 'inventory_discovery', 'metadata_acceptance',
+            'guid_completion', 'user_sync', 'watch_history', 'total',
+        })
+
+    def test_incremental_transport_is_shared_only_within_each_invocation(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        import requests
+        from api.services import metadata_collection
+
+        sessions = [MagicMock(), MagicMock()]
+        for session in sessions:
+            session.__enter__.return_value = session
+            session.get.return_value.status_code = 200
+            session.get.return_value.json.return_value = {'response': {'result': 'success', 'data': []}}
+        sessions[1].get.side_effect = requests.Timeout('fixture timeout')
+
+        def resolve(*, keys):
+            values = ('https://tautulli.invalid/custom', None, 'fixture-key')
+            return {key: SimpleNamespace(value=value) for key, value in zip(keys, values)}
+
+        def run(adapter, *, mode, dry_run):
+            self.assertEqual(mode, 'incremental')
+            adapter.clear_tautulli_cache()
+            self.assertEqual(adapter.fetch_tautulli_data('get_metadata'), [] if not dry_run else {})
+            if dry_run:
+                raise RuntimeError('fixture run failure')
+            self.assertEqual(adapter.fetch_tautulli_data('get_children_metadata'), [])
+            adapter.sync_users_from_tautulli(MagicMock(), MagicMock())
+
+        with patch.object(tautulli_sync.requests, 'Session', side_effect=sessions), \
+             patch.object(tautulli_sync, 'resolve_settings', side_effect=resolve) as settings, \
+             patch.object(metadata_collection, 'run', side_effect=run):
+            tautulli_sync.run_incremental_load(embed=False)
+            with self.assertRaisesRegex(RuntimeError, 'fixture run failure'):
+                tautulli_sync.run_incremental_load(embed=False, dry_run=True)
+
+        self.assertEqual(settings.call_count, 2)
+        first_calls = sessions[0].get.call_args_list
+        self.assertEqual([call.kwargs['params']['cmd'] for call in first_calls], [
+            'delete_cache', 'get_metadata', 'get_children_metadata', 'get_users',
+        ])
+        self.assertEqual([call.args[0] for call in first_calls], [
+            'https://tautulli.invalid/custom/api/v2', 'https://tautulli.invalid/custom/api/v2',
+            'https://tautulli.invalid/custom/api/v2', 'https://tautulli.invalid/custom',
+        ])
+        self.assertTrue(all(call.kwargs['timeout'] == 30 for call in first_calls))
+        self.assertTrue(all(call.kwargs['params']['apikey'] == 'fixture-key' for call in first_calls))
+        self.assertEqual(sessions[0].cookies.clear.call_count, 4)
+        self.assertIsNone(tautulli_sync._COLLECTOR_TAUTULLI.get())
+        for session in sessions:
+            session.__exit__.assert_called_once()
 
     def test_fetch_pages_detects_malformed_payload(self):
         with patch.object(tautulli_sync, "fetch_tautulli_data", return_value={}):
