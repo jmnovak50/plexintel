@@ -434,10 +434,18 @@ Dimension Explorer displays labels and assessments through its existing views;
 its manual review action is enabled for the current text/user layout. A review
 uses one dimension; use the CLI for a batch forecast and budget.
 
-The eligible explanation path additionally requires compatible label provenance
-and a current matching SHAP/model/prediction context. Historical labels from the
-previous encoder remain retired. A same-numbered coordinate or stale SHAP context
-is insufficient. Other embedding migration/writer safeguards remain enabled.
+Automatic selection, Dimension Explorer and explanation queries can reuse saved
+media labels across predictive policy changes. Reuse requires the original feature
+configuration and label provenance to agree, with matching encoder identity, media
+serializer and coordinate mapping in the active configuration. This uses the
+existing config and label records and retains their original attribution. The
+explanation path still requires current matching SHAP and prediction context and
+applies existing quality and suppression controls. The CSV audit retains its
+configuration-specific assessment and usage scope.
+
+The labeling worker reads media evidence in bounded PostgreSQL batches and
+projects only the vector and its validation fields. It validates every vector
+before sampling and retains the existing rank order and exact prompt hashes.
 
 ## Ollama and deployment
 

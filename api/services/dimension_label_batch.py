@@ -186,9 +186,11 @@ def persist_result(conn, context, row, result, model, *, regenerate=False, sourc
         if current_context(conn)!=context:
             raise ValueError('Production provenance changed during labeling; candidate not saved')
         before = original.get_existing_label_row(cur,dimension)
-        cur.execute('SELECT config_id,feature_space_id,contract_hash,encoder_digest FROM embedding_labels WHERE dimension=%s',(dimension,))
+        cur.execute('''SELECT ''' + compatible_label_sql() + '''
+            FROM embedding_labels saved JOIN embedding_feature_config c ON c.active
+            WHERE saved.dimension=%s''',(dimension,))
         previous = cur.fetchone()
-        incompatible = previous is not None and tuple(previous)!=(context['config_id'],context['feature_space_id'],context['contract_hash'],context['encoder_digest'])
+        incompatible = previous is not None and not previous[0]
         saved,outcome = original.save_label_result(cur,dimension,result,review_mode=regenerate or incompatible,dim_type=row['side'],
             minimum_label_coverage_percent=row['prompt'].get('minimum_label_coverage_percent',original.MINIMUM_LABEL_COVERAGE_PERCENT),
             maximum_low_overlap_percent=row['prompt'].get('maximum_low_overlap_percent',original.MAXIMUM_LOW_OVERLAP_PERCENT))

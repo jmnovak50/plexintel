@@ -6,6 +6,7 @@ manual batch; coordinate values and their canonical physical lineage are checked
 import hashlib
 import re
 import json
+from uuid import uuid4
 
 from psycopg2.extras import RealDictCursor
 
@@ -13,12 +14,9 @@ from api.services.dimension_config import get_active_config, feature_groups, req
 
 
 def compatible_label_sql(label='saved', config='c'):
-    return f"""({config}.metadata->>'architecture'='public-text-predictor/1.0'
-        AND {config}.metadata->>'ordering'='media_text,user'
-        AND {label}.config_id={config}.config_id
-        AND {label}.feature_space_id={config}.metadata->>'feature_space_id'
-        AND {label}.contract_hash={config}.metadata->>'contract_hash'
-        AND {label}.encoder_digest={config}.metadata->>'encoder_digest')"""
+    return f"""semantic_label_compatible(
+        {label}.dimension,{label}.config_id,{label}.feature_space_id,
+        {label}.contract_hash,{label}.encoder_digest,{config}.config_id,{config}.metadata)"""
 
 
 def validate_context(config, state=None, control=None):
@@ -69,17 +67,25 @@ def checked_vectors(rows, context):
     return ids,np.asarray(values,dtype='<f4').reshape((-1,768))
 
 
+def read_media_vectors(conn, context):
+    # Stream only the fields checked below. Keep the caller's publication snapshot.
+    with conn.cursor(name='label_media_' + uuid4().hex, cursor_factory=RealDictCursor) as cur:
+        cur.itersize = 128
+        cur.execute('''SELECT e.rating_key AS id,e.embedding::text AS embedding,jsonb_build_object(
+                'feature_space_id',e.provenance->'feature_space_id',
+                'vector_sha256',e.provenance->'vector_sha256',
+                'encoder_digest',e.provenance->'encoder_digest') AS record
+            FROM public.media_embeddings e ORDER BY e.rating_key''')
+        return checked_vectors(cur, context)
+
+
 class Evidence:
     def __init__(self, conn, fetch_count=None):
         import gpt_utils as gpt
         self.fetch_count = fetch_count or gpt.DEFAULT_FETCH_ITEMS
         self.context = current_context(conn)
-        self.vectors = {}
+        self.vectors = {'media': read_media_vectors(conn, self.context)}
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            for side,table,key,kind in [('media','media_embeddings','rating_key','media_text')]:
-                cur.execute(f'''SELECT e.{key} AS id,e.embedding::text AS embedding,e.provenance AS record
-                    FROM public.{table} e ORDER BY e.{key}''')
-                self.vectors[side] = checked_vectors(cur.fetchall(),self.context)
             cur.execute('SELECT rating_key,media_type,plex_guid,show_rating_key FROM public.library ORDER BY rating_key')
             from api.services.dimension_sampling import sample_groups
             self.groups = sample_groups(cur.fetchall())

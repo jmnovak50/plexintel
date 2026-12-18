@@ -15,7 +15,7 @@ import pytest
 
 import gpt_utils as gpt
 from api.embedding_generation.contracts import fingerprint
-from api.services.dimension_labeling import Evidence, checked_vectors, validate_context
+from api.services.dimension_labeling import Evidence, checked_vectors, read_media_vectors, validate_context
 from api.services.dimension_label_batch import choose, parser, persist_result, workload_forecast, validate_sample_counts
 from api.services.labeling_costs import (Pricing, UsageLedger, BudgetExceeded, LabelingError, failure_diagnostic,
                                        forecast, token_usage, usage_report, pricing_for_model)
@@ -123,6 +123,57 @@ def test_checked_vectors_retain_unnormalized_user_coordinate_values():
     record=dict(feature_space_id=context['feature_space_id'],vector_sha256=hashlib.sha256(values.tobytes()).hexdigest(),encoder_digest=context['encoder_digest'])
     ids,matrix=checked_vectors([dict(id='fictional',embedding=json.dumps(values.tolist()),record=record)],context)
     assert ids==['fictional'] and np.array_equal(matrix[0],values)
+
+
+@pytest.mark.parametrize('interrupted',[False,True])
+def test_streamed_vectors_preserve_prompts_and_close_cursor(interrupted):
+    _,_,context=context_fixture()
+    random=np.random.default_rng(421)
+    vectors=random.standard_normal((192,768)).astype('<f4')
+    records=[dict(id=key,embedding=json.dumps(values.tolist()),
+        record=dict(feature_space_id=context['feature_space_id'],encoder_digest=context['encoder_digest'],
+                    vector_sha256=hashlib.sha256(values.tobytes()).hexdigest()))
+        for key,values in enumerate(vectors)]
+    conn=MagicMock()
+    cursor=conn.cursor.return_value
+    stream=cursor.__enter__.return_value
+
+    def rows():
+        yield from records[:128]
+        if interrupted:
+            raise psycopg2.OperationalError('fictional interrupted delivery')
+        yield from records[128:]
+
+    stream.__iter__.return_value=rows()
+    if interrupted:
+        with pytest.raises(psycopg2.OperationalError):
+            read_media_vectors(conn,context)
+    else:
+        existing=checked_vectors(records,context)
+        corrected=read_media_vectors(conn,context)
+        assert existing[0]==corrected[0]
+        np.testing.assert_array_equal(existing[1],corrected[1])
+        media=pd.DataFrame(dict(rating_key=existing[0],title=[f'Fixture {key}' for key in existing[0]],
+            media_type='movie',summary='Fictional movie about a workplace rivalry.',year=2012))
+        evidence=[]
+        for sample in (existing,corrected):
+            instance=Evidence.__new__(Evidence)
+            instance.context=context
+            instance.fetch_count=8
+            instance.vectors={'media':sample}
+            instance.groups={}
+            instance.media=media
+            instance.prompt_cache={}
+            evidence.append(instance)
+        for dimension in (0,18,381,767):
+            original,revised=(item.prompt(dimension) for item in evidence)
+            assert original['prompt_text']==revised['prompt_text']
+            for tail in ('positive_items','negative_items'):
+                pd.testing.assert_frame_equal(original[tail],revised[tail])
+    cursor.__exit__.assert_called_once()
+    stream.fetchall.assert_not_called()
+    conn.commit.assert_not_called()
+    conn.close.assert_not_called()  # Connection ownership stays with the caller.
 
 
 @pytest.mark.parametrize('dimension,side,index',[(0,'media',0),(767,'media',767),(768,'user',0),(1535,'user',767)])
@@ -265,13 +316,15 @@ def sql_db():
                 CREATE TABLE shap_impact(user_id text,rating_key integer,dimension integer,shap_value double precision);
                 CREATE TABLE recommendations(username text,rating_key integer,scored_at timestamp);
                 CREATE TABLE shap_prediction_context(username text,rating_key integer,scored_at timestamp,config_id text,model_version text);
-                CREATE TABLE embedding_dimension_admin(config_id text,dimension integer,suppressed boolean);
+                CREATE TABLE embedding_dimension_admin(config_id text,dimension integer,suppressed boolean,paused boolean DEFAULT false);
                 CREATE TABLE embedding_label_history(history_id serial,dimension integer,old_label text,old_label_type text,old_explainable boolean,
                     old_display_label text,old_needs_review boolean,old_last_reviewed_at timestamp,old_review_attempt_count integer,old_next_review_at timestamp,
                     new_label text,change_reason text,changed_at timestamp);
                 CREATE TABLE embedding_dimension_assessments(assessment_id serial,dimension integer,config_id text,source text,provider text,model text,
                     prompt jsonb,result jsonb,saved boolean,outcome text,before_state jsonb,after_state jsonb,review_id integer,created_at timestamptz DEFAULT now());''')
             migration=Path('api/db/migrations/005_semantic_dimension_labeling.sql').read_text().replace('public.',schema+'.')
+            cur.execute(migration)
+            migration=Path('api/db/migrations/008_semantic_media_label_compatibility.sql').read_text().replace('public.',schema+'.')
             cur.execute(migration)
             config,_,_=context_fixture()
             cur.execute('INSERT INTO embedding_feature_config VALUES(%s,%s,true)',(config['config_id'],Json(config)))
@@ -348,6 +401,78 @@ def test_sql_explanation_path_rejects_old_generation_and_stale_shap(sql_db):
         cur.execute('UPDATE embedding_labels SET feature_space_id=%s',(context['feature_space_id'],))
         cur.execute("INSERT INTO embedding_dimension_admin VALUES('fictional-config',0,true)")
         assert selected()==[]
+
+
+@pytest.mark.parametrize('policy_change,compatible',[
+    ('movie_revisit_days',True),('tv_revisit_days',True),('scoring_completion',True),
+    ('new_model',True),('encoder',False),('media_serializer',False),
+    ('coordinate',False),('unknown_origin',False),('missing_encoder_contract',False),
+])
+def test_media_label_compatibility_across_publications(sql_db,policy_change,compatible):
+    conn,schema=sql_db
+    config=context_fixture()[0]
+    config['contract']['encoder'].update(dimensions=768,normalization='ollama-l2-unit/1.0',num_ctx=8192,num_batch=2048)
+    before=copy.deepcopy(config)
+    before['contract'].update(movie_revisit_days=21,tv_revisit_days=14)
+    afterward=copy.deepcopy(before)
+    if policy_change in ('movie_revisit_days','tv_revisit_days'):
+        afterward['contract'][policy_change]=30
+    elif policy_change=='scoring_completion':
+        afterward['scoring_policy']={'watched_engagement_threshold':0.9}
+    elif policy_change=='encoder':
+        afterward['encoder_digest']=afterward['contract']['encoder']['digest']='c'*64
+    elif policy_change=='media_serializer':
+        afterward['contract']['media_serializer']='fictional/2'
+    elif policy_change in ('coordinate','unknown_origin','missing_encoder_contract'):
+        afterward['contract']['movie_revisit_days']=30
+        if policy_change=='coordinate':
+            afterward['feature_names'][0]='other_coordinate'
+        elif policy_change=='missing_encoder_contract':
+            before['contract']['encoder'].pop('normalization')
+    afterward['model_sha256']='d'*64
+    for item in (before,afterward):
+        digest=fingerprint(item['contract'])
+        item.update(config_id=digest[:24],feature_space_id=digest,contract_hash=digest)
+    with conn.cursor() as cur:
+        cur.execute('DELETE FROM embedding_feature_config')
+        if before['config_id']!=afterward['config_id'] and policy_change!='unknown_origin':
+            cur.execute('INSERT INTO embedding_feature_config VALUES(%s,%s,false)',(before['config_id'],Json(before)))
+        cur.execute('INSERT INTO embedding_feature_config VALUES(%s,%s,true)',(afterward['config_id'],Json(afterward)))
+        cur.execute("""INSERT INTO embedding_labels(dimension,label,display_label,explainable,needs_review,
+            config_id,feature_space_id,contract_hash,encoder_digest)
+            VALUES(0,'fictional label','fictional label',true,false,%s,%s,%s,%s)""",
+            tuple(before[name] for name in ('config_id','feature_space_id','contract_hash','encoder_digest')))
+        cur.execute("INSERT INTO recommendations VALUES('fictional-viewer',1,'2000-01-01')")
+        cur.execute("INSERT INTO shap_prediction_context VALUES('fictional-viewer',1,'2000-01-01',%s,%s)",
+            (afterward['config_id'],afterward['model_sha256']))
+        cur.execute("INSERT INTO shap_impact VALUES('fictional-viewer',1,0,2),('fictional-viewer',1,1,1)")
+        query='SELECT * FROM '+schema+".selected_embedding_labels('fictional-viewer',1)"
+        cur.execute(query)
+        assert bool(cur.fetchall()) is compatible
+        cur.execute('SELECT config_id,feature_space_id FROM embedding_labels')
+        assert cur.fetchone()==(before['config_id'],before['feature_space_id'])
+        if policy_change=='movie_revisit_days':
+            from api.services.dimension_label_batch import candidates
+            evidence=Mock(context=validate_context(afterward))
+            evidence.prompt.side_effect=lambda dim:dict(prompt_text=str(dim),skipped_reason=None)
+            args=parser().parse_args([])
+            eligible,_=candidates(conn,evidence,args=args)
+            assert [row['dimension'] for row in choose(eligible,args)]==[1]
+            args.regenerate=True
+            eligible,_=candidates(conn,evidence,args=args)
+            assert [row['dimension'] for row in choose(eligible,args)]==[0,1]
+            cur.execute("UPDATE shap_impact SET shap_value=3 WHERE dimension=1")
+            eligible,_=candidates(conn,evidence,args=args)
+            assert [row['dimension'] for row in choose(eligible,args)]==[1,0]
+            cur.execute('UPDATE shap_prediction_context SET model_version=%s',(before['model_sha256'],))
+            cur.execute(query)
+            assert cur.fetchall()==[]
+            cur.execute('UPDATE shap_prediction_context SET model_version=%s',(afterward['model_sha256'],))
+            cur.execute('INSERT INTO embedding_dimension_admin(config_id,dimension,suppressed) VALUES(%s,0,true)',(before['config_id'],))
+            cur.execute(query)
+            assert cur.fetchall()==[]
+        cur.execute('SELECT COUNT(*) FROM embedding_dimension_assessments')
+        assert cur.fetchone()[0]==0
 
 
 def test_sql_persistence_reuses_original_governance_and_records_provenance(sql_db,monkeypatch):

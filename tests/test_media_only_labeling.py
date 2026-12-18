@@ -29,11 +29,15 @@ def test_media_evidence_constructor_never_reads_users_or_training(monkeypatch):
     vector=np.arange(768,dtype='<f4')
     row=dict(id=1,embedding=vector,record=dict(feature_space_id=ctx['feature_space_id'],encoder_digest=ctx['encoder_digest'],vector_sha256=hashlib.sha256(vector.tobytes()).hexdigest()))
     conn=MagicMock();cur=conn.cursor.return_value.__enter__.return_value
-    cur.fetchall.side_effect=[[row],[dict(rating_key=1,media_type='movie',plex_guid='plex://movie/a',show_rating_key=None)]]
+    cur.__iter__.return_value=iter([row])
+    cur.fetchall.return_value=[dict(rating_key=1,media_type='movie',plex_guid='plex://movie/a',show_rating_key=None)]
     metadata=Mock(return_value=pd.DataFrame());monkeypatch.setattr(gpt,'get_media_metadata',metadata)
     users=Mock(side_effect=AssertionError('private evidence read'));monkeypatch.setattr(gpt,'get_user_positive_training_examples',users)
     evidence=Evidence(conn)
     assert set(evidence.vectors)=={'media'}
+    assert cur.itersize==128
+    assert conn.cursor.call_args_list[0].kwargs['name'].startswith('label_media_')
+    cur.fetchall.assert_called_once()
     queries=' '.join(c.args[0] for c in cur.execute.call_args_list)
     assert 'user_embeddings' not in queries and 'training_data' not in queries and 'watch_history' not in queries
     users.assert_not_called();metadata.assert_called_once_with([1])
@@ -93,6 +97,30 @@ def test_selected_user_row_cannot_create_batch_or_reserve_request():
 
 # Real PostgreSQL queue preservation and diagnostic ownership, using only the named fixture DB.
 from tests.test_dimension_explorer import database
+
+
+def test_invalid_later_evidence_row_closes_postgresql_cursor(database):
+    from contextlib import closing
+    from psycopg2.extras import Json
+    from api.services.dimension_labeling import read_media_vectors
+
+    connect,_=database
+    _,_,context=context_fixture()
+    values=np.arange(768,dtype='<f4')
+    vector='['+','.join(str(x) for x in values)+']'
+    provenance=Json(dict(feature_space_id=context['feature_space_id'],encoder_digest=context['encoder_digest'],
+        vector_sha256=hashlib.sha256(values.tobytes()).hexdigest()))
+    with closing(connect()) as conn,conn.cursor() as cur:
+        cur.execute('ALTER TABLE public.media_embeddings ADD COLUMN IF NOT EXISTS provenance jsonb')
+        cur.execute('DELETE FROM public.media_embeddings')
+        cur.execute('''INSERT INTO public.media_embeddings(rating_key,embedding,provenance)
+            SELECT k,%s::vector,CASE WHEN k=130 THEN '{}'::jsonb ELSE %s::jsonb END
+            FROM generate_series(1,130) AS k''',(vector,provenance))
+        with pytest.raises(ValueError,match='Physical labeling vector differs'):
+            read_media_vectors(conn,context)
+        cur.execute('SELECT count(*) FROM pg_cursors WHERE left(name,12)=%s',('label_media_',))
+        assert cur.fetchone()==(0,)
+        conn.rollback()
 
 
 def test_historical_user_reviews_are_visible_and_not_dispatched(database,monkeypatch):
