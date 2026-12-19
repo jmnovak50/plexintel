@@ -492,6 +492,8 @@ function MediaTypeBadge({ mediaType }: { mediaType: string }) {
   );
 }
 
+const DESKTOP_POSTER_SIZE = 'h-[180px] w-[120px]';
+
 function RecommendationPoster({
   posterUrl,
   plexItemUrl,
@@ -504,7 +506,7 @@ function RecommendationPoster({
   size?: 'desktop' | 'mobile';
 }) {
   const [hasImageError, setHasImageError] = useState(false);
-  const sizeClass = size === 'mobile' ? 'h-24 w-16' : 'h-20 w-14';
+  const sizeClass = size === 'mobile' ? 'h-24 w-16' : DESKTOP_POSTER_SIZE;
 
   useEffect(() => {
     setHasImageError(false);
@@ -755,7 +757,7 @@ function RecommendationTitleCell({
   return (
     <div className="flex items-start gap-3">
       <RecommendationPoster posterUrl={rec.poster_url} plexItemUrl={rec.plex_item_url} title={rec.title} />
-      <div>
+      <div className="xl:min-w-20 xl:[overflow-wrap:anywhere]">
         <p className="text-sm font-semibold leading-tight text-slate-900">{rec.title}</p>
       </div>
     </div>
@@ -826,7 +828,7 @@ const DesktopRecommendationsTable = memo(function DesktopRecommendationsTable({
               <SortableTableHeader label="Episode" column="episode_number" sortOrder={sortOrder} onSort={onSort} />
               <th className="px-4 py-3">Year</th>
               <th className="px-4 py-3">Genres</th>
-              <th className="px-4 py-3">Why this?</th>
+              <th className="px-4 py-3 xl:min-w-60">Why this?</th>
               <th className="px-4 py-3">Score</th>
               <th className="px-4 py-3">Actions</th>
             </tr>
@@ -1016,7 +1018,7 @@ function RecommendationsLoadingSkeleton() {
           {Array.from({ length: 6 }).map((_, index) => (
             <div key={`desktop-skeleton-${index}`} className="flex items-center gap-4 border-b border-slate-100 py-4 last:border-b-0">
               <div className="h-8 w-8 rounded-lg bg-slate-200" />
-              <div className="h-20 w-14 rounded-lg bg-slate-200" />
+              <div className={`${DESKTOP_POSTER_SIZE} shrink-0 rounded-lg bg-slate-200`} />
               <div className="flex-1 space-y-2">
                 <div className="h-4 w-1/3 rounded bg-slate-200" />
                 <div className="h-3 w-1/4 rounded bg-slate-200" />
