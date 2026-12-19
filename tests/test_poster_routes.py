@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
+import requests
 
 from api.routes import poster_routes
 from api.services import poster_service
@@ -17,6 +18,14 @@ def _response(status_code: int, content_type: str):
         headers={"Content-Type": content_type},
         content=b"",
     )
+
+
+def _poster_response(size: tuple[int, int], *, image_format: str = "PNG"):
+    image = BytesIO()
+    Image.new("RGB", size, color=(32, 64, 128)).save(image, format=image_format)
+    response = _response(200, Image.MIME[image_format])
+    response.content = image.getvalue()
+    return response
 
 
 class PosterRouteTests(unittest.TestCase):
@@ -212,7 +221,7 @@ class PosterRouteTests(unittest.TestCase):
 
         def fake_get_setting_value(key: str):
             values = {
-                "tautulli.base_url": "https://tautulli.example.com",
+                "tautulli.base_url": "https://alternate.example.com",
                 "tautulli.api_url": "https://tautulli.example.com/api/v2",
                 "tautulli.api_key": "secret-key",
             }
@@ -234,6 +243,89 @@ class PosterRouteTests(unittest.TestCase):
             direct_call.kwargs["params"],
             {"img": "/library/metadata/123/thumb/456", "apikey": "secret-key"},
         )
+
+    def test_fetch_tautulli_image_prefers_api_on_same_server_with_web_proxy_fallback(self):
+        with self._poster_source(), patch.object(
+            poster_service.requests, "get", side_effect=[_response(403, "text/html"), _response(200, "image/png")],
+        ) as get:
+            response = poster_service.fetch_tautulli_image("/library/metadata/123/thumb/456")
+
+        self.assertEqual(response.headers["Content-Type"], "image/png")
+        self.assertEqual([call.args[0] for call in get.call_args_list], [
+            "https://tautulli.example.com/api/v2",
+            "https://tautulli.example.com/pms_image_proxy",
+        ])
+
+    def _poster_source(self):
+        settings = {
+            "tautulli.base_url": "https://tautulli.example.com",
+            "tautulli.api_url": "https://tautulli.example.com/api/v2",
+            "tautulli.api_key": "secret-key",
+        }
+        return patch.object(poster_service, "get_setting_value", side_effect=settings.get)
+
+    def test_sized_episodes_reuse_the_parent_artwork_request(self):
+        poster = _poster_response((180, 270), image_format="JPEG")
+        with self._poster_source(), patch.object(poster_service, "connect_db") as connect, patch.object(
+            poster_service.requests, "get", return_value=poster,
+        ) as get:
+            cursor = connect.return_value.cursor.return_value.__enter__.return_value
+            parent_path = "/library/metadata/100/thumb/1234"
+            cursor.fetchone.side_effect = [
+                {"media_type": "episode", "thumb_path": f"/library/metadata/{key}/thumb/5678",
+                 "parent_thumb_path": parent_path}
+                for key in (101, 102)
+            ]
+
+            for key in (101, 102):
+                self.assertEqual(
+                    poster_service.fetch_poster_image_for_rating_key(key, width=180),
+                    {"content": poster.content, "content_type": "image/jpeg"},
+                )
+
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args_list[0], get.call_args_list[1])
+        self.assertEqual(get.call_args.kwargs["params"], {
+            "cmd": "pms_image_proxy", "apikey": "secret-key", "img": parent_path,
+            "width": 180, "img_format": "jpg",
+        })
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    def test_unsuitable_sized_posters_fall_back_to_local_resize(self):
+        rejected_responses = (
+            requests.Timeout(),
+            _response(404, "text/html"),
+            _response(200, "image/jpeg"),
+            _poster_response((180, 270)),
+            _poster_response((120, 180), image_format="JPEG"),
+            _poster_response((180, 1000), image_format="JPEG"),
+        )
+        original = _poster_response((600, 338))
+        for rejected in rejected_responses:
+            with self.subTest(rejected=rejected), self._poster_source(), patch.object(
+                poster_service, "connect_db",
+            ) as connect, patch.object(poster_service.requests, "get", side_effect=[rejected, original]) as get:
+                cursor = connect.return_value.cursor.return_value.__enter__.return_value
+                cursor.fetchone.return_value = {"media_type": "movie", "thumb_path": "/library/metadata/42/thumb/789"}
+                payload = poster_service.fetch_poster_image_for_rating_key(42, width=180)
+                self.assertEqual(get.call_count, 2)
+                self.assertNotIn("width", get.call_args.kwargs["params"])
+                self.assertEqual(payload["content_type"], "image/jpeg")
+                with Image.open(BytesIO(payload["content"])) as image:
+                    self.assertEqual(image.size, (180, 101))
+
+    def test_uncommon_width_uses_local_resize_without_upscaling(self):
+        original = _poster_response((120, 180))
+        with self._poster_source(), patch.object(poster_service, "connect_db") as connect, patch.object(
+            poster_service.requests, "get", return_value=original,
+        ) as get:
+            cursor = connect.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchone.return_value = {"media_type": "show", "thumb_path": "/library/metadata/42/thumb/789"}
+            payload = poster_service.fetch_poster_image_for_rating_key(42, width=300)
+
+        self.assertEqual(payload, {"content": original.content, "content_type": "image/png"})
+        self.assertEqual(get.call_count, 1)
+        self.assertNotIn("width", get.call_args.kwargs["params"])
 
     def test_fetch_tautulli_image_raises_when_no_proxy_returns_image(self):
         direct_response = _response(200, "text/html;charset=utf-8")
@@ -274,37 +366,16 @@ class PosterRouteTests(unittest.TestCase):
         self.assertEqual(response.headers["Access-Control-Allow-Origin"], "*")
         self.assertTrue(response.body)
 
-    def test_public_poster_route_resizes_when_width_is_requested(self):
-        image = BytesIO()
-        Image.new("RGB", (600, 900), color=(32, 64, 128)).save(image, format="PNG")
+    def test_public_poster_route_resolves_width_and_thumbnail_precedence(self):
+        for args, width in (({}, None), ({"thumb": True}, 180), ({"w": 180}, 180), ({"w": 240, "thumb": True}, 240)):
+            with self.subTest(args=args), patch.object(
+                poster_routes, "fetch_poster_image_for_rating_key",
+                return_value={"content": b"poster", "content_type": "image/jpeg"},
+            ) as fetch:
+                response = poster_routes.get_poster(42, **args)
 
-        with patch.object(
-            poster_routes,
-            "fetch_poster_image_for_rating_key",
-            return_value={"content": image.getvalue(), "content_type": "image/png"},
-        ):
-            response = poster_routes.get_poster(42, w=180)
-
-        self.assertEqual(response.media_type, "image/jpeg")
-        with Image.open(BytesIO(response.body)) as resized:
-            self.assertEqual(resized.width, 180)
-            self.assertEqual(resized.height, 270)
-
-    def test_public_poster_route_thumb_uses_thumbnail_width(self):
-        image = BytesIO()
-        Image.new("RGB", (600, 900), color=(32, 64, 128)).save(image, format="PNG")
-
-        with patch.object(
-            poster_routes,
-            "fetch_poster_image_for_rating_key",
-            return_value={"content": image.getvalue(), "content_type": "image/png"},
-        ):
-            response = poster_routes.get_poster(42, thumb=True)
-
-        self.assertEqual(response.media_type, "image/jpeg")
-        with Image.open(BytesIO(response.body)) as resized:
-            self.assertEqual(resized.width, 180)
-            self.assertEqual(resized.height, 270)
+            fetch.assert_called_once_with(42, width=width)
+            self.assertEqual(response.body, b"poster")
 
 
 if __name__ == "__main__":

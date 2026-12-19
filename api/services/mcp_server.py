@@ -59,7 +59,6 @@ from api.services.mcp_auth import (
 from api.services.poster_service import (
     build_public_poster_url,
     fetch_poster_image_for_rating_key,
-    resize_poster_image_to_width,
 )
 from api.services.poster_markup_service import (
     build_poster_gallery_payload,
@@ -816,16 +815,11 @@ def _detect_native_image_mime(content: bytes) -> str:
 
 
 def _fetch_native_poster(rating_key: int) -> tuple[bytes, str] | None:
-    payload = fetch_poster_image_for_rating_key(rating_key)
+    payload = fetch_poster_image_for_rating_key(rating_key, width=NATIVE_POSTER_WIDTH)
     if not payload:
         return None
 
-    resized = resize_poster_image_to_width(
-        payload["content"],
-        payload.get("content_type"),
-        width=NATIVE_POSTER_WIDTH,
-    )
-    content = resized["content"]
+    content = payload["content"]
     if len(content) > NATIVE_POSTER_MAX_BYTES:
         raise NativePosterError(
             f"The resized poster exceeds the {NATIVE_POSTER_MAX_BYTES}-byte native image limit."

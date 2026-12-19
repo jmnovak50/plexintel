@@ -19,6 +19,8 @@ from api.services.app_settings import (
 
 DEFAULT_PLEX_WEB_BASE_URL = "https://app.plex.tv/desktop"
 AUTO_DISCOVERED_SOURCE = "auto_discovered"
+# The standard thumbnail and agent widths bound the number of cached variants.
+TAUTULLI_CACHED_POSTER_WIDTHS = frozenset({180, 240})
 PLACEHOLDER_PLEX_SERVER_IDENTIFIER_KEYS = {
     "serverid",
     "serveridentifier",
@@ -325,39 +327,35 @@ def _is_image_response(response: requests.Response) -> bool:
     return response.status_code == 200 and content_type.startswith("image/")
 
 
+def _can_prefer_tautulli_api(base_url: str | None, api_url: str | None) -> bool:
+    return bool(api_url and (not base_url or api_url.rstrip("/") == f"{base_url.rstrip('/')}/api/v2"))
+
+
 def fetch_tautulli_image(poster_path: str) -> requests.Response:
     last_error = None
     tautulli_url = get_setting_value("tautulli.base_url")
     tautulli_api_url = get_setting_value("tautulli.api_url")
     tautulli_api_key = get_setting_value("tautulli.api_key")
 
+    params = {"img": poster_path, "apikey": tautulli_api_key}
+    proxies = []
     if tautulli_url:
-        proxy_url = f"{tautulli_url.rstrip('/')}/pms_image_proxy"
-        try:
-            direct_response = requests.get(
-                proxy_url,
-                params={"img": poster_path, "apikey": tautulli_api_key},
-                allow_redirects=False,
-                timeout=20,
-            )
-            if _is_image_response(direct_response):
-                return direct_response
-        except requests.RequestException as exc:
-            last_error = exc
-
+        proxies.append((f"{tautulli_url.rstrip('/')}/pms_image_proxy", params, False))
     if tautulli_api_url:
+        proxies.append((tautulli_api_url, {**params, "cmd": "pms_image_proxy"}, True))
+    if _can_prefer_tautulli_api(tautulli_url, tautulli_api_url):
+        proxies.reverse()
+
+    for url, proxy_params, allow_redirects in proxies:
         try:
-            api_response = requests.get(
-                tautulli_api_url,
-                params={
-                    "cmd": "pms_image_proxy",
-                    "apikey": tautulli_api_key,
-                    "img": poster_path,
-                },
+            response = requests.get(
+                url,
+                params=proxy_params,
+                allow_redirects=allow_redirects,
                 timeout=20,
             )
-            if _is_image_response(api_response):
-                return api_response
+            if _is_image_response(response):
+                return response
         except requests.RequestException as exc:
             last_error = exc
 
@@ -367,10 +365,40 @@ def fetch_tautulli_image(poster_path: str) -> requests.Response:
     raise RuntimeError("Unable to fetch poster from Tautulli.")
 
 
+def _fetch_cached_tautulli_poster(
+    poster_path: str, *, api_url: str, api_key: str, width: int
+) -> Optional[dict[str, Any]]:
+    try:
+        # Leave height at the proxy's default so Plex fits the width without cropping.
+        response = requests.get(
+            api_url,
+            params={
+                "cmd": "pms_image_proxy",
+                "apikey": api_key,
+                "img": poster_path,
+                "width": width,
+                "img_format": "jpg",
+            },
+            allow_redirects=False,
+            timeout=5,
+        )
+        if _is_image_response(response):
+            with Image.open(BytesIO(response.content), formats=("JPEG",)) as image:
+                # A smaller image may already fit, and a height-limited image
+                # needs the original path to preserve width-only resizing.
+                if image.width == width and image.height < 1000:
+                    image.load()
+                    return {"content": response.content, "content_type": "image/jpeg"}
+    except (requests.RequestException, OSError, ValueError, Image.DecompressionBombError):
+        pass
+    return None
+
+
 def fetch_poster_image_for_rating_key(
     rating_key: Any,
     *,
     allow_unconfigured: bool = False,
+    width: int | None = None,
 ) -> Optional[dict[str, Any]]:
     tautulli_url = get_setting_value("tautulli.base_url")
     tautulli_api_url = get_setting_value("tautulli.api_url")
@@ -403,8 +431,15 @@ def fetch_poster_image_for_rating_key(
     if not poster_path:
         return None
 
+    if width in TAUTULLI_CACHED_POSTER_WIDTHS and _can_prefer_tautulli_api(tautulli_url, tautulli_api_url):
+        cached = _fetch_cached_tautulli_poster(
+            poster_path, api_url=tautulli_api_url, api_key=tautulli_api_key, width=width,
+        )
+        if cached is not None:
+            return cached
+
     response = fetch_tautulli_image(poster_path)
-    return {
-        "content": response.content,
-        "content_type": response.headers.get("Content-Type", "image/jpeg"),
-    }
+    content_type = response.headers.get("Content-Type", "image/jpeg")
+    if width is not None:
+        return resize_poster_image_to_width(response.content, content_type, width=width)
+    return {"content": response.content, "content_type": content_type}

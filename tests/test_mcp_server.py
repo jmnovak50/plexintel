@@ -687,7 +687,7 @@ class MCPServerTests(unittest.TestCase):
                     mcp_server,
                     "fetch_poster_image_for_rating_key",
                     return_value={"content": poster_bytes, "content_type": "image/jpeg"},
-                ):
+                ) as fetch:
                     response = anyio.run(
                         lambda: self._raw_authenticated_tool_call(
                             "get_poster_image_native",
@@ -695,6 +695,7 @@ class MCPServerTests(unittest.TestCase):
                         )
                     )
 
+        fetch.assert_called_once_with(42, width=mcp_server.NATIVE_POSTER_WIDTH)
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("location", response.headers)
         result = response.json()["result"]
@@ -749,7 +750,7 @@ class MCPServerTests(unittest.TestCase):
             with patch.object(
                 mcp_server,
                 "fetch_poster_image_for_rating_key",
-                side_effect=lambda rating_key: posters_by_key[rating_key],
+                side_effect=lambda rating_key, *, width: posters_by_key[rating_key],
             ):
                 result = mcp_server.build_poster_gallery_native_result(
                     rating_keys=[11, 22, 33]
@@ -801,17 +802,12 @@ class MCPServerTests(unittest.TestCase):
             with patch.object(
                 mcp_server,
                 "fetch_poster_image_for_rating_key",
-                return_value={"content": _jpeg_bytes(), "content_type": "image/jpeg"},
+                return_value={
+                    "content": b"x" * (mcp_server.NATIVE_POSTER_MAX_BYTES + 1),
+                    "content_type": "image/jpeg",
+                },
             ):
-                with patch.object(
-                    mcp_server,
-                    "resize_poster_image_to_width",
-                    return_value={
-                        "content": b"x" * (mcp_server.NATIVE_POSTER_MAX_BYTES + 1),
-                        "content_type": "image/jpeg",
-                    },
-                ):
-                    result = mcp_server.build_poster_image_native_result(42)
+                result = mcp_server.build_poster_image_native_result(42)
 
         self.assertTrue(result.isError)
         self.assertIn(str(mcp_server.NATIVE_POSTER_MAX_BYTES), result.content[0].text)

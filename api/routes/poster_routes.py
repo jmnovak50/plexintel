@@ -1,7 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from api.services.poster_service import fetch_poster_image_for_rating_key, resize_poster_image_to_width
+from api.services.poster_service import fetch_poster_image_for_rating_key
 
 router = APIRouter()
 
@@ -12,8 +12,9 @@ def get_poster(
     w: Annotated[int | None, Query(ge=1, le=1200)] = None,
     thumb: Annotated[bool, Query()] = False,
 ):
+    width = 180 if thumb and w is None else w
     try:
-        payload = fetch_poster_image_for_rating_key(rating_key)
+        payload = fetch_poster_image_for_rating_key(rating_key, width=width)
     except Exception as exc:
         detail = str(exc)
         if detail == "Poster proxy is not configured.":
@@ -23,18 +24,9 @@ def get_poster(
     if not payload:
         raise HTTPException(status_code=404, detail="Poster not found.")
 
-    poster_payload = payload
-    width = 180 if thumb and w is None else w
-    if width is not None:
-        poster_payload = resize_poster_image_to_width(
-            payload["content"],
-            payload.get("content_type"),
-            width=width,
-        )
-
     return Response(
-        content=poster_payload["content"],
-        media_type=poster_payload["content_type"],
+        content=payload["content"],
+        media_type=payload["content_type"],
         headers={
             "Cache-Control": "public, max-age=3600",
             "Access-Control-Allow-Origin": "*",
