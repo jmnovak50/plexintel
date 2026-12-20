@@ -48,6 +48,9 @@ METRICS.update({'cached_input_tokens','cumulative_input_tokens','cumulative_outp
 METRICS.update({'published_reused','pending_reused','durably_persisted','published_invalid','published_incompatible',
                 'pending_invalid','pending_incompatible','pending_lookup_seconds','persistence_seconds',
                 'pending_retained','pending_backup_covered','pending_obsolete','pending_invalid_removed','pending_cleanup_seconds'})
+METRICS.update({'metadata_observed','metadata_compared','metadata_differences','metadata_corrections',
+                'metadata_equivalent','metadata_deferred','metadata_conflicts','metadata_write_seconds',
+                'metadata_revision_scans','metadata_detail_requests'})
 
 
 def labeling_status(value):

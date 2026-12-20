@@ -36,6 +36,19 @@ def item_line(value):
     if op=='labeling':return labeling_line(value.get('data') or {})
     if op=='quality_warning':return '⚠️ '+str(value['message'])
     if op=='evaluation':return completion_summary('train_model',dict(evaluation=value['evaluation']))
+    if op=='metadata_corrected':
+        return '   '+title(value)+' — catalog metadata updated ('+', '.join(value['attributes'])+')'
+    if op=='metadata_deferred':
+        return '   '+title(value)+' — catalog metadata deferred ('+', '.join(
+            field+' '+reason for field,reason in sorted(value.get('reasons',{}).items()))+')'
+    if op=='metadata_refresh':
+        labels={'metadata_observed':'Observations','metadata_compared':'Compared','metadata_differences':'Differences',
+                'metadata_corrections':'Corrected','metadata_equivalent':'Equivalent','metadata_deferred':'Deferred',
+                'metadata_conflicts':'Conflicts','metadata_revision_scans':'Plex scans',
+                'metadata_detail_requests':'Plex detail calls','metadata_seconds':'Seconds','metadata_write_seconds':'Write seconds'}
+        summary=', '.join(label+' '+scalar(value[key]) for key,label in labels.items() if key in value)
+        reasons=', '.join(reason+' '+scalar(count) for reason,count in sorted(value.get('reasons',{}).items()))
+        return '📊 Catalog metadata refresh — '+summary+(' ('+reasons+')' if reasons else '')
     if op=='embedding':return '   🎬 Embedding '+title(value)
     if op=='inference_completed':return '   🎬 Encoder completed '+title(value)+' — awaiting durable persistence'
     if op=='embedded':return '✅ Embedded '+title(value)+(' — durably persisted' if value.get('durably_persisted') else '')

@@ -6,16 +6,19 @@ Predictive metadata/serializers and their independent lifecycle are untouched.
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from hashlib import sha256
+from collections import defaultdict
 import json
 import math
 from uuid import uuid4, UUID
 
 import psycopg2
 from psycopg2 import sql
-from psycopg2.extras import Json
+from psycopg2.extras import Json, execute_values
+from api.predictive.contracts import clean
 from api.predictive.recovery import stable_identity, IdentityError
 
 CONTRACT = 'plexintel.metadata-ingestion/1'
+CATALOG_REFRESH_SOURCE = 'verified-plex-catalog-refresh/1'
 LOCK = (184727, 73)
 KINDS = {'movie', 'show', 'season', 'episode'}
 FIELDS = ('title','year','duration','media_type','summary','rating','added_at',
@@ -266,16 +269,21 @@ def writer_lock(cur):
     if not row_dict(cur, cur.fetchone())['acquired']: raise Busy('metadata_writer_busy')
 
 
-def snapshot(cur, rating_key, *, lock=False):
-    cur.execute('SELECT * FROM public.library WHERE rating_key=%s' + (' FOR UPDATE' if lock else ''), (rating_key,))
-    result = row_dict(cur, cur.fetchone())
-    if result is None: return None
+def snapshots(cur, rating_keys, *, lock=False):
+    credits = []
     for name, (links, dictionary, fk) in RELATIONS.items():
-        order = ',m.cast_order' if name == 'actors' else ''
-        cur.execute(sql.SQL('SELECT d.id,d.name{} FROM public.{} m JOIN public.{} d ON d.id=m.{} WHERE m.media_id=%s ORDER BY d.id').format(
-            sql.SQL(order), sql.Identifier(links), sql.Identifier(dictionary), sql.Identifier(fk)), (rating_key,))
-        result[name] = [row_dict(cur, x) for x in cur.fetchall()]
-    return result
+        order = ", 'cast_order', m.cast_order" if name == 'actors' else ''
+        credits.append(sql.SQL("""COALESCE((SELECT jsonb_agg(jsonb_build_object('id',d.id,'name',d.name{})
+                      ORDER BY d.id) FROM public.{} m JOIN public.{} d ON d.id=m.{}
+                      WHERE m.media_id=l.rating_key),'[]'::jsonb) AS {}""").format(
+            sql.SQL(order), sql.Identifier(links), sql.Identifier(dictionary), sql.Identifier(fk), sql.Identifier(name)))
+    cur.execute(sql.SQL('SELECT l.*, {} FROM public.library l WHERE l.rating_key=ANY(%s) ORDER BY l.rating_key {}').format(
+        sql.SQL(', ').join(credits), sql.SQL('FOR UPDATE OF l' if lock else '')), (list(rating_keys),))
+    return {row['rating_key']: row for row in (row_dict(cur, value) for value in cur.fetchall())}
+
+
+def snapshot(cur, rating_key, *, lock=False):
+    return snapshots(cur, [rating_key], lock=lock).get(rating_key)
 
 
 def parent_metadata(cur, rating_key):
@@ -342,17 +350,22 @@ def _check_parents(cur, item, *, lock=True, lineage=None, previewed_parent_guids
             raise Conflict('season_changed')
 
 
-def _event(cur, key, operation_id, operation, outcome, *, operator, reason,
-           evidence=None, before=None, after=None, changes=None):
+EVENT_INSERT = '''INSERT INTO public.metadata_ingestion_events
+    (operation_id,rating_key,operation,outcome,contract_version,source_observed_at,
+     operator,reason,before_hash,after_hash,evidence,changes)'''
+
+
+def _event_values(key, operation_id, operation, outcome, *, operator, reason,
+                  evidence=None, before=None, after=None, changes=None):
     evidence = evidence or {}
-    cur.execute('''INSERT INTO public.metadata_ingestion_events
-        (operation_id,rating_key,operation,outcome,contract_version,source_observed_at,
-         operator,reason,before_hash,after_hash,evidence,changes)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING event_id''',
-        (str(operation_id), key, operation, outcome, CONTRACT, evidence.get('observed_at'),
-         operator, reason, fingerprint(before) if before else None,
-         fingerprint(after) if after else None, Json(evidence),
-         Json(json.loads(json.dumps(changes or {},default=lambda x: x.isoformat() if isinstance(x,datetime) else str(x))))))
+    return (str(operation_id), key, operation, outcome, CONTRACT, evidence.get('observed_at'),
+            operator, reason, fingerprint(before) if before else None,
+            fingerprint(after) if after else None, Json(evidence), Json(json_value(changes or {})))
+
+
+def _event(cur, key, operation_id, operation, outcome, **kwargs):
+    cur.execute(EVENT_INSERT + ' VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING event_id',
+                _event_values(key, operation_id, operation, outcome, **kwargs))
     return row_dict(cur, cur.fetchone())['event_id']
 
 
@@ -456,7 +469,7 @@ def record_deferral(cur, key, operation_id, exc):
 
 
 def make_plan(cur, key, *, fields=None, relationships=None, operator, reason, mode='correct',
-              operation_id=None, evidence=None, before=None, previewed_parent_guids=None):
+              operation_id=None, evidence=None, before=None, previewed_parent_guids=None, accepted=None):
     if not operator.strip() or not reason.strip() or mode not in ('complete','correct'):
         raise MetadataError('correction_identity_and_reason_required')
     before = snapshot(cur, key) if before is None else before
@@ -471,7 +484,7 @@ def make_plan(cur, key, *, fields=None, relationships=None, operator, reason, mo
                 preview_before=json_value({x:before.get(x) for x in (*fields,*relationships)}))
     if evidence:
         plan['evidence'] = evidence
-    _validate_existing_plan(cur, plan, before, previewed_parent_guids=previewed_parent_guids)
+    _validate_existing_plan(cur, plan, before, previewed_parent_guids=previewed_parent_guids, accepted=accepted)
     return plan
 
 
@@ -545,15 +558,17 @@ def _validate_plan(plan, before):
                     raise MetadataError('invalid_order')
 
 
-def _validate_existing_plan(cur, plan, before, *, lock_parents=False, previewed_parent_guids=None):
+def _validate_existing_plan(cur, plan, before, *, lock_parents=False, previewed_parent_guids=None, accepted=None):
     _validate_plan(plan, before)
     if 'plex_guid' in plan['fields']:
         _validate_guid_edit(cur, plan, before, lock_parents=lock_parents, previewed_parent_guids=previewed_parent_guids)
-    if ingestion_status(cur, before['rating_key'])['accepted']:
+    if accepted is None:
+        accepted = ingestion_status(cur, before['rating_key'])['accepted']
+    if accepted:
         validate_core({**before, **plan['fields']})
 
 
-def validate_preview(cur, plan, *, before=None, lock_parents=False):
+def validate_preview(cur, plan, *, before=None, lock_parents=False, accepted=None):
     key=integer(plan['rating_key'],required=True)
     before=snapshot(cur,key) if before is None else before
     if before is None or fingerprint(before) != plan['before_hash']:
@@ -562,7 +577,7 @@ def validate_preview(cur, plan, *, before=None, lock_parents=False):
         raise Conflict('identity_changed')
     if plan.get('preview_before') != json_value({x:before.get(x) for x in (*plan['fields'],*plan['relationships'])}):
         raise Conflict('preview_values_changed')
-    _validate_existing_plan(cur, plan, before, lock_parents=lock_parents)
+    _validate_existing_plan(cur, plan, before, lock_parents=lock_parents, accepted=accepted)
     return before
 
 
@@ -594,11 +609,154 @@ def apply_plan(cur, plan):
             if action in ('add','replace'): _write_relationships(cur, key, name, values,overwrite_order=action=='replace')
     after = snapshot(cur, key)
     if before == after: return 'unchanged'
-    _event(cur, key, plan['operation_id'], plan['mode'], 'applied', operator=plan['operator'], reason=plan['reason'],
-           evidence={**plan.get('evidence', {}),'plan_hash':fingerprint(plan)}, before=before, after=after,
-           changes=dict(before={x: before.get(x) for x in (*fields, *plan['relationships'])},
-                        after={x: after.get(x) for x in (*fields, *plan['relationships'])}))
+    _event(cur, key, plan['operation_id'], plan['mode'], 'applied', **_correction_evidence(plan, before, after))
     return 'applied'
+
+
+def _correction_evidence(plan, before, after):
+    keys = (*plan['fields'], *plan['relationships'])
+    return dict(operator=plan['operator'], reason=plan['reason'], before=before, after=after,
+        evidence={**plan.get('evidence', {}), 'plan_hash': fingerprint(plan)},
+        changes=dict(before={key: before.get(key) for key in keys}, after={key: after.get(key) for key in keys}))
+
+
+REFRESH_FIELDS = frozenset(('title','episode_title','show_title','summary','episode_summary','year','duration'))
+
+
+def _refresh_fields(cur, plans):
+    groups = defaultdict(list)
+    for plan in plans:
+        fields = tuple(sorted(plan['fields']))
+        if fields:
+            groups[fields].append((plan['rating_key'], *(plan['fields'][name] for name in fields)))
+    for fields, values in groups.items():
+        assignments = sql.SQL(', ').join(sql.SQL('{}=v.{}::{}').format(
+            sql.Identifier(name), sql.Identifier(name), sql.SQL('integer' if name in ('year', 'duration') else 'text'))
+            for name in fields)
+        statement = sql.SQL('''UPDATE public.library l SET {} FROM (VALUES %s) v(rating_key,{})
+                              WHERE l.rating_key=v.rating_key''').format(
+                                  assignments, sql.SQL(', ').join(map(sql.Identifier, fields)))
+        execute_values(cur, statement, values, page_size=len(values))
+
+
+def _refresh_relationships(cur, plans):
+    for name, (links, dictionary, fk) in RELATIONS.items():
+        scoped = {p['rating_key']: p['relationships'][name]['values'] for p in plans if name in p['relationships']}
+        if not scoped:
+            continue
+        keys, names, ranks = [], [], []
+        for key, values in scoped.items():
+            for order, person in enumerate(values):
+                keys.append(key)
+                names.append(person)
+                ranks.append(order)
+        cur.execute(sql.SQL("""INSERT INTO public.{}(name)
+                    SELECT DISTINCT label FROM unnest(%s::text[]) t(label) ORDER BY label
+                    ON CONFLICT(name) DO NOTHING""").format(sql.Identifier(dictionary)), (names,))
+        params = (keys, names, ranks)
+        observed = sql.SQL('unnest(%s::integer[],%s::text[],%s::integer[]) AS s(media_id,name,cast_order)')
+        table, people, foreign_key = map(sql.Identifier, (links, dictionary, fk))
+        cur.execute(sql.SQL('''DELETE FROM public.{} l USING public.{} d
+            WHERE l.media_id=ANY(%s) AND l.{}=d.id
+            AND NOT EXISTS (SELECT 1 FROM {} WHERE s.media_id=l.media_id AND s.name=d.name)''').format(
+                table, people, foreign_key, observed), (list(scoped), *params))
+        order_column = sql.SQL(',cast_order') if name == 'actors' else sql.SQL('')
+        order_value = sql.SQL(',s.cast_order') if name == 'actors' else sql.SQL('')
+        conflict = sql.SQL('''DO UPDATE SET cast_order=EXCLUDED.cast_order
+                              WHERE links.cast_order IS DISTINCT FROM EXCLUDED.cast_order''') if name == 'actors' else sql.SQL('DO NOTHING')
+        cur.execute(sql.SQL('''INSERT INTO public.{} AS links(media_id,{}{}) SELECT s.media_id,d.id{}
+            FROM {} JOIN public.{} d ON d.name=s.name ORDER BY s.media_id,d.id
+            ON CONFLICT(media_id,{}) {}''').format(
+                table, foreign_key, order_column, order_value, observed, people, foreign_key, conflict), params)
+
+
+def validate_refresh_plans(cur, plans, *, lock=False):
+    """Validate a verified batch and recheck lineage without making any edits."""
+    if not plans:
+        return [], {}
+    require_schema(cur)
+    if lock:
+        writer_lock(cur)
+    keys = [p['rating_key'] for p in plans]
+    if len(set(keys)) != len(keys) or any(
+        p['mode'] != 'correct' or p.get('evidence', {}).get('catalog_refresh') != CATALOG_REFRESH_SOURCE
+        or not set(p['fields']) <= REFRESH_FIELDS
+        or any(r['action'] != 'replace' or not all(isinstance(v, str) for v in r['values'])
+               for r in p['relationships'].values()) for p in plans
+    ):
+        raise MetadataError('invalid_catalog_refresh_scope')
+    cur.execute('''SELECT rating_key,operation_id::text,evidence->>'plan_hash' AS plan_hash
+        FROM public.metadata_ingestion_events WHERE rating_key=ANY(%s) AND outcome='applied'
+        AND operation_id=ANY(%s::uuid[])''', (keys, [p['operation_id'] for p in plans]))
+    saved = {(row['rating_key'], row['operation_id']): row['plan_hash']
+             for row in (row_dict(cur, result) for result in cur.fetchall())}
+    todo = []
+    for plan in plans:
+        identity = (plan['rating_key'], plan['operation_id'])
+        if identity not in saved:
+            todo.append(plan)
+        elif saved[identity] != fingerprint(plan):
+            raise Conflict('operation_id_reused')
+    if not todo:
+        return [], {}
+    keys = [p['rating_key'] for p in todo]
+    cur.execute('''SELECT DISTINCT rating_key FROM public.metadata_ingestion_events
+                   WHERE rating_key=ANY(%s) AND operation='ingest' AND outcome='applied' ''', (keys,))
+    accepted = {row_dict(cur, row)['rating_key'] for row in cur.fetchall()}
+    parent_keys = {int(key) for p in todo for key in p['evidence'].get('verified_parents', {})}
+    parents = {}
+    parent_titles = {}
+    if parent_keys:
+        cur.execute('''SELECT rating_key,title,media_type,plex_guid,parent_rating_key,show_rating_key,season_number
+            FROM public.library WHERE rating_key=ANY(%s) ORDER BY rating_key''' + (' FOR SHARE' if lock else ''),
+                    (sorted(parent_keys),))
+        for result in cur.fetchall():
+            row = row_dict(cur, result)
+            key = row.pop('rating_key')
+            parent_titles[key] = row.pop('title')
+            parents[str(key)] = row
+    before = snapshots(cur, keys, lock=lock)
+    proposed = {plan['rating_key']: plan for plan in todo}
+    for plan in todo:
+        key = plan['rating_key']
+        if key not in before:
+            raise Conflict('stale_preview')
+        validate_preview(cur, plan, before=before[key], accepted=key in accepted)
+        if plan['evidence']['verified_guid'] != before[key]['plex_guid']:
+            raise Conflict('identity_changed')
+        anchors = plan['evidence'].get('verified_parents', {})
+        expected_keys = {str(before[key][field]) for field in ('parent_rating_key','show_rating_key')} \
+                        if before[key]['media_type'] in ('episode','season') else set()
+        if anchors.keys() != expected_keys or any(parents.get(k) != value for k,value in anchors.items()):
+            raise Conflict('parent_lineage_changed')
+        if expected_keys:
+            show_key = before[key]['show_rating_key']
+            show_plan = proposed.get(show_key, {})
+            if 'show_title' in plan['fields']:
+                title = show_plan.get('fields', {}).get('title', parent_titles[show_key])
+                if clean(title) != plan['fields']['show_title']:
+                    raise Conflict('parent_title_changed')
+            for name, inherited_key in plan['evidence'].get('inherited_relationships', {}).items():
+                if (inherited_key != show_key or name not in plan['relationships']
+                        or show_plan.get('relationships', {}).get(name) != plan['relationships'][name]):
+                    raise Conflict('inherited_relationship_scope_changed')
+    return todo, before
+
+
+def apply_refresh_plans(cur, plans):
+    """Apply observed corrections under the normal writer lock and receipt contract."""
+    todo, before = validate_refresh_plans(cur, plans, lock=True)
+    if not todo:
+        return []
+    _refresh_fields(cur, todo)
+    _refresh_relationships(cur, todo)
+    after = snapshots(cur, before)
+    applied = [plan for plan in todo if before[plan['rating_key']] != after[plan['rating_key']]]
+    if applied:
+        receipts = [_event_values(p['rating_key'], p['operation_id'], p['mode'], 'applied',
+                    **_correction_evidence(p, before[p['rating_key']], after[p['rating_key']])) for p in applied]
+        execute_values(cur, EVENT_INSERT + ' VALUES %s', receipts, page_size=len(receipts))
+    return applied
 
 
 def _check_guid_source(raw, key, kind):
@@ -777,5 +935,8 @@ def inverse_plan(cur, event_id, *, operator, reason):
             values=[{k:x[k] for k in ('name','cast_order') if k in x} for x in old]
             relations[name]={'action':'replace','values':values}
     evidence = {'inverse_guid_event_id': event['event_id']} if event['evidence'].get('guid_lineage') else None
+    if ('title' in fields and event['evidence'].get('catalog_refresh') == CATALOG_REFRESH_SOURCE
+            and event['evidence'].get('verified_guid') == current['plex_guid']):
+        evidence = {**(evidence or {}), 'catalog_refresh_inverse': event['event_id'], 'verified_guid': current['plex_guid']}
     return make_plan(cur,event['rating_key'],fields=fields,relationships=relations,
                      operator=operator,reason=reason,mode='correct',evidence=evidence,before=current)

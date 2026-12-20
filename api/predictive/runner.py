@@ -12,6 +12,7 @@ from .contracts import ContractError,fingerprint
 from .encoder import TextEncoder
 from .artifacts import current_config,model_config,save_model,load_model
 from .prepare import prepare
+from .metadata_refresh import refresh_catalog
 from .train import train
 from .scoring import score
 from .publication import writer_lock,source_signature,install_staging,stage_vectors,stage_training,stage_predictions,publish,verify
@@ -158,6 +159,8 @@ def run(conn,directory,*,frozen_source=None,plex=None,encoder=None,allow_stored_
             cur.execute('SELECT diagnostics,sample_weight FROM public.training_data LIMIT 0')
         conn.commit()
         pending=PendingVectors(conn);pending.require_schema()
+        metadata_refresh=None
+        refresh_metrics={}
         with reporter.span('source_sync'):
             if frozen_source:
                 if collect:raise ContractError('Frozen replay cannot collect live inputs')
@@ -168,14 +171,18 @@ def run(conn,directory,*,frozen_source=None,plex=None,encoder=None,allow_stored_
                         cwd=ROOT,timeout=1800)  # Retain collection diagnostics in the existing worker logs.
                     if process.returncode:raise ContractError('Source collection failed; previous predictions preserved')
                 config=policy
+                plex=plex or source.plex(config,directory/'plex-cache')
+                metadata_refresh,expected_catalog,preview=refresh_catalog(conn,plex,apply=True,log=reporter.log)
+                refresh_metrics=preview['metrics']
                 # One short repeatable-read source snapshot, not a training-long transaction.
                 conn.set_session(isolation_level='REPEATABLE READ',readonly=True)
                 snapshot=source.read_snapshot(conn);snapshot['as_of']=datetime.now(timezone.utc).isoformat()
+                if {str(row['rating_key']):row for row in snapshot['media']}!=expected_catalog:
+                    raise ContractError('Catalog changed between metadata refresh and predictive snapshot')
                 source_hash=source_signature(conn,snapshot=snapshot)
-                associations=load_associations(conn,[str(r['rating_key']) for r in snapshot['media']])
                 conn.rollback();conn.set_session(isolation_level='READ COMMITTED',readonly=False)
+                associations=None
                 source.event_availability(config,snapshot)
-                plex=plex or source.plex(config,directory/'plex-cache')
                 encoder=encoder or TextEncoder(config['ollama.host'],threads=config['ollama.threads'],timeout=config['ollama.timeout_s'])
             if frozen_source:
                 # A replay must describe this isolated database's exact raw sources.
@@ -188,10 +195,11 @@ def run(conn,directory,*,frozen_source=None,plex=None,encoder=None,allow_stored_
                 associations=load_associations(conn,[str(r['rating_key']) for r in snapshot['media']]);conn.commit()
             from .history_scope import partition_history
             snapshot=partition_history(snapshot)
-        reporter.done('source_sync',quarantined=snapshot['watch_coverage']['quarantined_watch_events'])
+        reporter.done('source_sync',quarantined=snapshot['watch_coverage']['quarantined_watch_events'],**refresh_metrics)
         # New inference commits independently; the prepared public bundle stays private.
         inputs,media,watches,users,rows,summary=prepare(conn,snapshot,plex,encoder,associations,
-            allow_stored_history=allow_stored_history,policy=policy,progress=reporter.progress,log=reporter.log,pending=pending)
+            allow_stored_history=allow_stored_history,policy=policy,progress=reporter.progress,log=reporter.log,pending=pending,
+            metadata_refresh=metadata_refresh)
         conn.commit()
         reporter.done('training_data',rows=summary['rows'],
             label_policy_skips=summary['skips'].get('label_policy',0),
@@ -242,6 +250,8 @@ def run(conn,directory,*,frozen_source=None,plex=None,encoder=None,allow_stored_
             evaluation=evaluation,ranking_comparison=ranking,predictive_seconds=time.monotonic()-started)
         result['pending_inference']=dict(durably_persisted=pending.persisted,persistence_seconds=pending.persistence_seconds,
             pending_lookup_seconds=pending.lookup_seconds,**pending_cleanup)
+        if refresh_metrics:
+            result['metadata_refresh']=refresh_metrics
         # Normal outputs are aggregate-only. Owner/title training manifests remain in DB.
         from .progress import labeling_status,labeling_metrics
         def labeling_output(value):

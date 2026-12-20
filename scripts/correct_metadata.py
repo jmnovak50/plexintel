@@ -20,7 +20,10 @@ def apply_transaction(conn, plan):
             cur.execute('SELECT pg_try_advisory_xact_lock(184726,72) AS acquired')
             if not metadata.row_dict(cur,cur.fetchone())['acquired']:
                 raise metadata.Busy('predictive_writer_busy')
-            outcome = metadata.apply_plan(cur, plan)
+            if plan.get('evidence', {}).get('catalog_refresh') == metadata.CATALOG_REFRESH_SOURCE:
+                outcome = 'applied' if metadata.apply_refresh_plans(cur,[plan]) else 'replayed'
+            else:
+                outcome = metadata.apply_plan(cur, plan)
         metadata.commit_metadata(conn,plan['rating_key'],plan['operation_id'])
         return outcome
     except metadata.CommitUncertain:
@@ -34,6 +37,26 @@ def apply_transaction(conn, plan):
             conn.commit()
         except Exception:
             conn.rollback()
+        raise
+
+
+def apply_refresh_transaction(conn, plans):
+    try:
+        with conn.cursor() as cur:
+            cur.execute('SELECT pg_try_advisory_xact_lock(184726,72) AS acquired')
+            if not metadata.row_dict(cur,cur.fetchone())['acquired']:
+                raise metadata.Busy('predictive_writer_busy')
+            applied = metadata.apply_refresh_plans(cur, plans)
+        if applied:
+            first = applied[0]
+            metadata.commit_metadata(conn, first['rating_key'], first['operation_id'])
+        else:
+            conn.rollback()
+        return len(applied)
+    except metadata.CommitUncertain:
+        raise
+    except Exception:
+        conn.rollback()
         raise
 
 
@@ -85,6 +108,9 @@ def cli(argv=None):
     preview.add_argument('--completion',action='store_true')
     preview.add_argument('--output',type=Path,required=True)
     preview.add_argument('--dry-run',action='store_true',help='Preview is always read-only')
+    refresh=commands.add_parser('preview-refresh',help='Compare selected accepted keys to verified live Plex metadata')
+    refresh.add_argument('--rating-key',type=int,action='append',required=True)
+    refresh.add_argument('--output',type=Path,required=True)
     orders=commands.add_parser('orders')
     orders.add_argument('--rating-key',type=int,required=True)
     orders.add_argument('--operator',required=True); orders.add_argument('--reason',required=True)
@@ -102,6 +128,11 @@ def cli(argv=None):
     args=parser.parse_args(argv)
     conn=None
     try:
+        if args.command=='preview-refresh':
+            from dotenv import load_dotenv
+            from api.predictive import source
+            from api.predictive.metadata_refresh import refresh_catalog
+            load_dotenv(ROOT/'.env',override=False)
         conn=connect_db(); conn.set_session(readonly=args.command!='apply' or args.dry_run)
         if args.command=='status':
             with conn.cursor() as cur: print(json.dumps(metadata.ingestion_status(cur,args.rating_key)))
@@ -114,6 +145,13 @@ def cli(argv=None):
                 plan=metadata.make_plan(cur,args.rating_key,operator=args.operator,reason=args.reason,
                                         mode='complete' if args.completion else 'correct',**changes)
             conn.rollback(); _write(args.output,plan)
+        elif args.command=='preview-refresh':
+            from api.services.app_settings import resolve_settings
+            settings={key: value.value for key,value in resolve_settings(
+                keys=['tautulli.api_url','tautulli.api_key'], require_database=True, conn=conn).items()}
+            conn.rollback()
+            _, _, report=refresh_catalog(conn,source.plex(settings,ROOT),rating_keys=args.rating_key)
+            _write(args.output,report)
         elif args.command=='orders':
             from api.services.library_service import fetch_tautulli_metadata
             raw=fetch_tautulli_metadata(args.rating_key)
@@ -127,11 +165,20 @@ def cli(argv=None):
             conn.rollback();_write(args.output,plan)
         else:
             plan=json.loads(args.plan.read_text())
+            refresh_batch = plan.get('plan_type') == metadata.CATALOG_REFRESH_SOURCE
             if args.dry_run:
                 with conn.cursor() as cur:
-                    metadata.validate_preview(cur,plan)
+                    if refresh_batch:
+                        metadata.validate_refresh_plans(cur,plan['plans'])
+                    elif plan.get('evidence', {}).get('catalog_refresh') == metadata.CATALOG_REFRESH_SOURCE:
+                        metadata.validate_refresh_plans(cur,[plan])
+                    else:
+                        metadata.validate_preview(cur,plan)
                 conn.rollback(); print('Validated preview; no database changes')
-            else: print(apply_transaction(conn,plan))
+            elif refresh_batch:
+                print(json.dumps(dict(applied=apply_refresh_transaction(conn,plan['plans']))))
+            else:
+                print(apply_transaction(conn,plan))
         return 0
     except Exception as exc:
         if conn: conn.rollback()

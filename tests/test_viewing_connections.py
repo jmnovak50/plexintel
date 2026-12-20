@@ -540,7 +540,7 @@ def test_episode_like_sentence_never_attaches_series_credit_to_episode(db,kind):
     assert 'because' not in text
 
 
-def test_policy_two_replaces_old_results_once_without_source_mutation(db,monkeypatch):
+def test_current_policy_replaces_old_results_once_without_source_mutation(db,monkeypatch):
     common(db);get(db)
     execute(db,"UPDATE viewing_connection_context SET policy_version='viewing-history-connections/1'")
     before=scalar(db,'SELECT count(*) FROM watch_history')
@@ -549,7 +549,43 @@ def test_policy_two_replaces_old_results_once_without_source_mutation(db,monkeyp
     monkeypatch.setattr(v,'derive',counted)
     assert get(db)[0][2] and get(db)[0][2]
     assert calls==[1] and scalar(db,'SELECT count(*) FROM watch_history')==before
-    assert scalar(db,'SELECT policy_version FROM viewing_connection_context')=='viewing-history-connections/2'
+    assert scalar(db,'SELECT policy_version FROM viewing_connection_context')==v.POLICY
+
+
+def test_verified_rename_preserves_prior_watch_and_rejects_recycled_key(db):
+    from api.services import metadata_ingestion as ingestion
+
+    common(db)
+    assert get(db)[0][2]['source_title']=='Film 1'
+    with db.cursor() as cur:
+        plan=ingestion.make_plan(cur,1,fields={'title':'Renamed film'},operator='fixture',
+                                 reason='Verified Plex rename',evidence={'catalog_refresh':v.REFRESH_SOURCE,
+                                 'verified_guid':'plex://movie/1'})
+        ingestion.apply_refresh_plans(cur,[plan])
+    db.commit()
+    assert get(db)[0][2]['source_title']=='Renamed film'
+    assert scalar(db,'SELECT title FROM watch_history')=='Film 1'
+    execute(db,"UPDATE library SET plex_guid='plex://movie/recycled' WHERE rating_key=1")
+    assert get(db)[0][2] is None
+
+
+def test_series_rename_uses_audited_parent_identity_for_historical_episode(db):
+    from api.services import metadata_ingestion as ingestion
+
+    title(db,10,kind='show')
+    title(db,11,kind='season',parent_rating_key=10,show_rating_key=10,season_number=1)
+    for key in (12,13):
+        title(db,key,kind='episode',parent_rating_key=11,show_rating_key=10,season_number=1,episode_number=key-11)
+    watch(db,12)
+    assert get(db,(13,))[0][13]['source_title']=='Film 10'
+    with db.cursor() as cur:
+        plan=ingestion.make_plan(cur,10,fields={'title':'Renamed series'},operator='fixture',
+            reason='Verified fixture rename',evidence={'catalog_refresh':v.REFRESH_SOURCE,
+            'verified_guid':'plex://show/10'})
+        ingestion.apply_refresh_plans(cur,[plan])
+    db.commit()
+    assert get(db,(13,))[0][13]['source_title']=='Renamed series'
+    assert scalar(db,'SELECT title FROM watch_history')=='Film 10'
 
 
 def test_different_facts_from_one_source_are_not_arbitrarily_limited(db):

@@ -6,7 +6,8 @@ from uuid import uuid4
 import numpy as np
 from psycopg2 import sql
 from .contracts import ContractError,fingerprint,specification,modality_contract,media_text,watch_text,vector,configured_engagement_thresholds
-from .recovery import CanonicalTitles,IdentityError,Resolver,POLICY
+from .recovery import CanonicalTitles,IdentityError
+from .metadata_refresh import MediaMetadata
 from .features import ProfileContext,training_rows,SUPERVISION_POLICY,unseen_candidate_keys
 from .eligibility_quarantine import profile_exclusions
 from .progress import media_log_fields
@@ -83,7 +84,7 @@ def refresh_vector(spec,kind,key,source,text,old,encoder,stats,*,log=None,pendin
     return result
 
 
-def prepare(conn,snapshot,plex,encoder,associations,*,allow_stored_history=False,policy=None,progress=lambda stage,**metrics:None,log=None,pending=None):
+def prepare(conn,snapshot,plex,encoder,associations,*,allow_stored_history=False,policy=None,progress=lambda stage,**metrics:None,log=None,pending=None,metadata_refresh=None):
     if pending is None:
         pending=PendingVectors(conn);pending.require_schema()
     spec=specification(encoder.identity,policy=policy)
@@ -93,33 +94,12 @@ def prepare(conn,snapshot,plex,encoder,associations,*,allow_stored_history=False
     sources={str(row['rating_key']):row for row in snapshot['media']}
     started=time.monotonic()
     progress('media_text',completed=0,expected=len(sources))
-    resolver=Resolver(plex,sources,associations)
-    resolver.catalog=[];revisions={}
-    for row in plex.catalog():
-        resolver.catalog.append({k:row.get(k) for k in ('ratingKey','type','guid','parentRatingKey','index')})
-        if row.get('updatedAt') is not None:
-            revisions[str(row['ratingKey'])]=fingerprint({k:row.get(k) for k in
-                ('updatedAt','guid','type','parentRatingKey','grandparentRatingKey')})
+    metadata_refresh=metadata_refresh or MediaMetadata(plex,sources,associations)
+    metadata_refresh.resolver.sources=sources
     old=cache(conn,'media_text');media={};stats=Counter(published_reused=0,pending_reused=0,inferred=0,durably_persisted=0)
     for key,source in sources.items():
         previous=(old.get(key) or {}).get('provenance',{}).get('source',{})
-        revision_keys=previous.get('_revision_keys',[])
-        known=revision_keys and all(k in revisions for k in revision_keys)
-        signature=fingerprint(dict(source=source,revisions=[(k,revisions[k]) for k in revision_keys])) if known else None
-        if signature and previous.get('_revision')==signature:
-            source=previous
-        else:
-            value,_,origin=resolver.payload(source)
-            if not allow_stored_history and any(c['source']=='stored-library' for c in origin['components'].values()):
-                raise ContractError('Stored-only descriptive recovery needs explicit --allow-stored-history approval')
-            revision_keys=sorted({str(c['resolved_key']) for c in origin['components'].values() if c.get('resolved_key')})
-            base_source=source
-            source=dict(source)
-            source.update(metadata=value,metadata_origin=origin,
-                _metadata_recovery=dict(policy=POLICY,reason='Verified live identity recovery; stored history only when explicitly allowed',
-                    approved_at=snapshot['as_of']),_revision_keys=revision_keys)
-            source['_revision']=(fingerprint(dict(source=base_source,revisions=[(k,revisions[k]) for k in revision_keys]))
-                                 if revision_keys and all(k in revisions for k in revision_keys) else None)
+        source=metadata_refresh.source(key,source,previous,snapshot['as_of'],allow_stored_history)
         item_log=(lambda operation,**fields:log('media_text',operation,**media_log_fields(key,source),**fields)) if log else None
         media[key]=refresh_vector(spec,'media_text',key,source,media_text(source['metadata']),old,encoder,stats,log=item_log,pending=pending,
             observe=lambda:progress('media_text',completed=len(media),expected=len(sources),**stats))

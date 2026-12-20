@@ -4,14 +4,16 @@ Only attach() is an activation boundary. derive() is also usable with an explici
 read-only production connection for private previews. Never render stored JSON directly.
 """
 from collections import defaultdict
+from datetime import timezone
 import logging
 import os
 
 from psycopg2.extras import RealDictCursor, Json, execute_values
 from api.db.connection import connect_db
 from api.predictive.recovery import stable_identity, IdentityError
+from api.services.metadata_refresh import REFRESH_SOURCE
 
-POLICY = 'viewing-history-connections/2'
+POLICY = 'viewing-history-connections/3'
 MAX_PAGE = 250
 log = logging.getLogger(__name__)
 
@@ -32,6 +34,7 @@ class Catalog:
     def __init__(self, rows):
         self.rows = {r['rating_key']: r for r in rows}
         self.groups = defaultdict(list)
+        self.recorded_titles = defaultdict(list)
         self.ids = {k: identity(r) for k, r in self.rows.items()}
         for key, canonical in self.ids.items():
             if canonical: self.groups[canonical].append(key)
@@ -77,11 +80,58 @@ class Catalog:
         if not self.canonical(key): return None
         return self.representative(row.get('show_rating_key')) if row.get('media_type') in ('episode', 'season') else self.representative(key)
 
+    def apply_rename_evidence(self, events):
+        by_key = defaultdict(list)
+        for event in events:
+            by_key[event['rating_key']].append(event)
+        for key, receipts in by_key.items():
+            row = self.rows.get(key)
+            if not row or not self.canonical(key):
+                continue
+            title = row['title']
+            aliases = []
+            for receipt in receipts:
+                before, after = receipt['changes'].get('before', {}), receipt['changes'].get('after', {})
+                if aliases:
+                    alias, _, upper_bound = aliases[-1]
+                    aliases[-1] = (alias, receipt['recorded_at'], upper_bound)
+                if receipt['operation'] == 'ingest' or 'plex_guid' in after:
+                    break
+                evidence = receipt['evidence']
+                known = evidence.get('catalog_refresh') == REFRESH_SOURCE or evidence.get('catalog_refresh_inverse')
+                if (not known or evidence.get('verified_guid') != row['plex_guid'] or after.get('title') != title
+                        or not isinstance(before.get('title'), str)):
+                    break
+                title = before['title']
+                aliases.append((title.strip().casefold(), None, receipt['recorded_at']))
+            self.recorded_titles[key] = aliases
+
+    def matches_recorded_title(self, key, title, happened_at):
+        if happened_at is None:
+            return False
+        if happened_at.tzinfo is None:
+            happened_at = happened_at.replace(tzinfo=timezone.utc)
+        return any(title == alias and (start is None or start <= happened_at) and happened_at <= end
+                   for alias,start,end in self.recorded_titles[key])
+
 
 def _catalog(cur):
     cur.execute('''SELECT rating_key,plex_guid,media_type,title,year,duration,
         parent_rating_key,show_rating_key,season_number,episode_number FROM public.library''')
-    return Catalog(cur.fetchall())
+    catalog = Catalog(cur.fetchall())
+    cur.execute("SELECT to_regclass('public.metadata_ingestion_events') AS relation")
+    if cur.fetchone()['relation'] is not None:
+        cur.execute("""WITH renamed AS (
+                SELECT DISTINCT rating_key FROM public.metadata_ingestion_events WHERE outcome='applied'
+                AND (changes->'after') ? 'title'
+                AND (evidence->>'catalog_refresh'=%s OR evidence ? 'catalog_refresh_inverse')
+            )
+            SELECT e.rating_key,e.recorded_at,e.operation,e.evidence,e.changes
+            FROM renamed JOIN public.metadata_ingestion_events e USING(rating_key)
+            WHERE e.outcome='applied' AND (e.operation='ingest' OR (e.changes->'after') ?| ARRAY['title','plex_guid'])
+            ORDER BY e.rating_key,e.event_id DESC""", (REFRESH_SOURCE,))
+        catalog.apply_rename_evidence(cur.fetchall())
+    return catalog
 
 
 def _evidence(cur, username, catalog):
@@ -117,7 +167,8 @@ def _evidence(cur, username, catalog):
                 watched &= catalog.canonical(r['show_rating_key']) == catalog.canonical(row.get('show_rating_key'))
             # Detect stale/recycled local-key evidence; no fuzzy matching.
             if r.get('title') and r['title'].strip().casefold() != src['title'].strip().casefold():
-                watched = False
+                recorded_key = r.get('show_rating_key') if row['media_type'] == 'episode' else key
+                watched &= catalog.matches_recorded_title(recorded_key, r['title'].strip().casefold(), r['happened_at'])
         if not watched and not liked: continue
         state = groups.setdefault(group, dict(fact_key=group,canonical=catalog.canonical(group),title=src['title'],
             media_type=src['media_type'],year=src.get('year'),like_scope=None,liked=False,fraction=0.0,events=set(),last_seen=''))

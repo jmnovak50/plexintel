@@ -72,6 +72,21 @@ def plex(config,cache):
     return Plex(server['pms_url'],row[0],cache)
 
 
+def read_media(cur, media_keys=None, *, revisions=False):
+    columns = """, m.provenance->'source'->>'_revision' AS revision,
+            m.provenance->'source'->'_revision_keys' AS revision_keys""" if revisions else ''
+    cur.execute('''SELECT l.rating_key,l.title,l.summary,l.year,l.duration,l.media_type,
+        l.parent_rating_key,l.show_rating_key,l.season_number,l.episode_number,
+        l.thumb_path,l.parent_thumb_path,l.grandparent_thumb_path,l.plex_guid''' + columns + '''
+        FROM public.library l FULL JOIN public.media_embeddings m USING(rating_key)
+        WHERE (%s::integer[] IS NULL OR COALESCE(l.rating_key,m.rating_key)=ANY(%s))
+        ORDER BY COALESCE(l.rating_key,m.rating_key)''', (media_keys, media_keys))
+    rows = [dict(row) for row in cur.fetchall()]
+    if any(row['rating_key'] is None for row in rows):
+        raise ContractError('Orphan legacy media vectors require explicit reconciliation')
+    return serializable(rows)
+
+
 def read_snapshot(conn, *, media_keys=None, max_events=None):
     """No schema helpers or pipeline imports. Caller supplies read-only connection.
 
@@ -79,15 +94,7 @@ def read_snapshot(conn, *, media_keys=None, max_events=None):
     unmatched legacy rows cause explicit failures rather than silent omission.
     """
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute('''SELECT l.rating_key,l.title,l.summary,l.year,l.duration,l.media_type,
-            l.parent_rating_key,l.show_rating_key,l.season_number,l.episode_number,
-            l.thumb_path,l.parent_thumb_path,l.grandparent_thumb_path,l.plex_guid
-            FROM public.library l FULL JOIN public.media_embeddings m USING(rating_key)
-            WHERE (%s::integer[] IS NULL OR COALESCE(l.rating_key,m.rating_key)=ANY(%s))
-            ORDER BY COALESCE(l.rating_key,m.rating_key)''',(media_keys,media_keys))
-        media=[dict(r) for r in cur.fetchall()]
-        if any(r['rating_key'] is None for r in media):
-            raise ContractError('Orphan legacy media vectors require explicit reconciliation')
+        media = read_media(cur, media_keys)
         cur.execute('''SELECT wh.watch_id,we.watch_id AS legacy_watch_id,wh.username,wh.rating_key,wh.watched_at,
             wh.played_duration AS played_seconds,wh.percent_complete
             FROM public.watch_history wh FULL JOIN public.watch_embeddings we USING(watch_id)

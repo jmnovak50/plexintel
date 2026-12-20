@@ -85,7 +85,13 @@ def number(value, *, minimum=0):
         raise ContractError('Invalid numeric metadata')
     return int(value) if value.is_integer() else value
 
-def metadata(raw, show=None, season=None):
+def show_context(show):
+    return {key: value for key, value in metadata(show).items() if key in (
+        'title', 'original_title', 'year', 'synopsis', 'genres', 'creators', 'studio', 'production_companies',
+        'countries', 'original_language', 'collections', 'cast', 'writers', 'directors', 'content_rating')}
+
+
+def metadata(raw, show=None, season=None, *, normalized_show=None):
     """Project Plex JSON only; absent fields stay null/empty, never invented.
 
     Numeric ratings/votes/popularity, user state and technical file details are
@@ -103,7 +109,7 @@ def metadata(raw, show=None, season=None):
     if kind in ('season', 'episode'):
         if not show or show.get('type') != 'show' or (not clean(show.get('title'))):
             raise ContractError('TV child requires verified parent-show metadata')
-        parent = {k: v for k, v in metadata(show).items() if k in ('title', 'original_title', 'year', 'synopsis', 'genres', 'creators', 'studio', 'production_companies', 'countries', 'original_language', 'collections', 'cast', 'writers', 'directors', 'content_rating')}
+        parent = show_context(show) if normalized_show is None else normalized_show
     return dict(media_type=kind, title=title, original_title=clean(raw.get('originalTitle')), year=number(raw.get('year')), runtime_minutes=number(raw['duration']) / 60000 if raw.get('duration') is not None else None, genres=names(raw.get('Genre')), synopsis=clean(raw.get('summary')), cast=names([v for _, v in cast], ordered=True, limit=CAST_LIMIT), directors=names(raw.get('Director')), writers=names(raw.get('Writer')), creators=names(raw.get('Creator')), studio=clean(raw.get('studio')), production_companies=names(raw.get('ProductionCompany')), tagline=clean(raw.get('tagline')), content_rating=clean(raw.get('contentRating')), countries=names(raw.get('Country')), original_language=clean(raw.get('originalLanguage')), audio_languages=names([s.get('languageCode') or s.get('language') for m in raw.get('Media') or [] for p in m.get('Part') or [] for s in p.get('Stream') or [] if s.get('streamType') == 2]), collections=names(raw.get('Collection')), show_context=parent, season_context=dict(title=clean(season.get('title')), synopsis=clean(season.get('summary')), year=number(season.get('year')), season_number=number(season.get('index'))) if kind == 'episode' and season and (season.get('type') == 'season') else None, season_number=number(raw.get('parentIndex') if kind == 'episode' else raw.get('index')) if kind in ('episode', 'season') else None, episode_number=number(raw.get('index')) if kind == 'episode' else None, episode_title=title if kind == 'episode' else None, episode_synopsis=clean(raw.get('summary')) if kind == 'episode' else None)
 
 def media_text(value):

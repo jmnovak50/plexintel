@@ -1,7 +1,9 @@
 # Normalized metadata acceptance
 
-Existing library metadata is a stable internal snapshot. Ordinary collection
-discovers absent titles and accepts them once. Incremental GUID repair also
+The existing library row and its relationship tables own current PlexIntel
+metadata. Ordinary collection discovers absent titles and accepts them once.
+The daily predictor refreshes verified catalog fields when Plex revisions change.
+Incremental GUID repair also
 handles missing GUIDs and verified provisional TV identities as scoped edits.
 Predictive source validation, cache reuse, eligibility and publication remain
 owned by the predictor.
@@ -68,7 +70,7 @@ This preserves the existing schema and audit meaning; **no migration is needed**
 The operator status reports `deferred_initial` while that remains the latest
 initial attempt; successful later acceptance reports `accepted` and retains all
 prior receipts. Ordinary ingestion retries absent titles naturally. There is
-no new scheduler or ongoing refresh of accepted metadata.
+no additional scheduler. The daily predictor handles refresh of accepted metadata.
 
 Before deferring, the collector checks for a concurrent accepted row and protects
 previous applied receipts, existing descendants, media/watch vectors, published
@@ -139,6 +141,78 @@ Recently Added launcher or change timers.
 `--dry-run` for normalized modes uses a read-only database connection and skips
 schema bootstrap, source cache clear, users/history writes and inference.
 Preview means no attempted INSERT followed by rollback: sequences stay unchanged.
+
+### Conditional daily refresh and reconciliation preview
+
+After initial acceptance and GUID repair, the daily worker reads the existing
+catalog and published metadata revision evidence, without fetching vectors for
+catalog comparison. It scans Plex revisions once. One resolver shares exact-key
+item details and verified parent details with predictive preparation. An
+unchanged signature uses the prior source and skips catalog comparison. A
+targeted preview can surface accumulated discrepancies on unchanged keys.
+The refresh runs before the final repeatable-read predictive snapshot and source
+signature. A changed catalog after that snapshot still fails the existing
+publication drift check.
+
+Exact local keys, typed GUIDs, and TV hierarchy and coordinates are required for
+catalog correction. Recovered and stored-only sources remain available to the
+existing predictive path. Routine changes include title and episode title,
+synopsis and episode synopsis, year, materialized show title, sub-second
+differences in playables' same-scope runtime, and comparable credits.
+The runtime precision window accounts for millisecond deltas below the existing
+whole-second reporting granularity. Larger changes need edition evidence.
+Nominal show and season runtimes remain a separate scope. Thumbnail versions on
+the same Plex item preserve their current poster path and cache behavior.
+
+Manual corrections retain ownership of their fields. A missing or malformed
+field never authorizes a catalog clear. Empty credit collections require review
+before removing known links. Direct and inherited credits are compared in their
+own scope. A parent change updates a child's materialized inherited credits only
+when an existing acceptance receipt proves the scope. Where prior verified,
+same-identity input can fill an unavailable or ambiguous observation, the
+predictor can retain the attributable component and defer catalog edits for that
+component. The retained observation time is recorded and the revision remains
+eligible for a future retry. Differences with no comparable prior evidence are
+reported for review. Writers, studio, countries and content rating remain in
+predictive metadata because the primary catalog has no fields for them.
+
+The writer bulk-validates before hashes and expected identities under the
+existing metadata mutex, batches equivalent SQL operations and commits actual
+edits and correction receipts in one transaction. Relationship deltas preserve
+links that already match. Remote fetches finish before the correction transaction.
+The existing commit-resolution path checks the atomic batch's first applied
+receipt if the connection loses its acknowledgement. The current catalog can
+advance before the next predictive publication. A later predictive failure
+leaves the preceding published model, scores and historical provenance available.
+Score-only retains its incumbent source-value check. A future daily retry uses
+the existing published and pending vector checks.
+
+A scoped preview uses the same observation policy and reports candidate
+corrections, equivalent values, and deferred fields. It issues read-only Plex
+requests and uses a read-only database connection:
+
+```sh
+python scripts/correct_metadata.py preview-refresh --rating-key 123 \
+  --output /tmp/plexintel-private-refresh-preview.json
+python scripts/correct_metadata.py apply --plan /tmp/plexintel-private-refresh-preview.json --dry-run
+```
+
+Review ambiguous entries and any manual overrides. The output includes the
+exact correction plans. The existing `apply` command accepts the reviewed
+batch under the predictive and metadata writer locks. Refresh the preview
+near the authorized application window. Apply rechecks catalog before hashes
+and parent lineage. Use the existing receipt-backed inverse workflow for catalog rollback.
+Predictive last-good recovery covers the published model and derived data.
+Retain the scoped catalog before-state separately for a reconciliation window.
+
+Grouped watch history and playhead completion keep their existing policies.
+A verified rename can match an older exact recorded title through a contiguous
+same-GUID receipt chain. An unverified edit or a GUID transition breaks the
+chain. Recorded playback titles remain intact. Catalog invalidation continues
+through the existing triggers, with batched writes and receipts committing
+together.
+
+### Explicit operations
 
 Explicit correction preparation (examples describe the interface, not authority
 to mutate production):

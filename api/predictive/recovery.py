@@ -6,7 +6,7 @@ uses captured library fields and separately captured stored semantic association
 from datetime import datetime, timezone
 from uuid import uuid4
 from psycopg2.extras import RealDictCursor
-from .contracts import ContractError, fingerprint, metadata,utc,MEDIA_VERSION,POSTER_HIERARCHY
+from .contracts import ContractError, fingerprint, metadata, show_context,utc,MEDIA_VERSION,POSTER_HIERARCHY
 from .io import SourceError
 
 POLICY = 'verified-plex-or-stored-history/1.0'
@@ -249,7 +249,24 @@ def validate_origin(source,key):
 class Resolver:
     def __init__(self, plex, sources, associations):
         self.plex=plex;self.sources=sources;self.associations=associations
-        self.catalog=None;self.cache={}
+        self.catalog=None;self.cache={};self.show_metadata={}
+        self.details={}
+        self.missing_details=set()
+        self.detail_requests=0
+
+    def _details(self, key):
+        identity = str(key)
+        if identity in self.missing_details:
+            raise SourceError('HTTP_404')
+        if identity not in self.details:
+            self.detail_requests += 1
+            try:
+                self.details[identity] = self.plex.metadata(key)
+            except SourceError as exc:
+                if str(exc) == 'HTTP_404':
+                    self.missing_details.add(identity)
+                raise
+        return self.details[identity]
 
     def _catalog(self):
         if self.catalog is None:
@@ -264,7 +281,7 @@ class Resolver:
         if not source:raise ContractError('Historical TV context is absent from the captured library')
         kind=source['media_type'];guid=source.get('plex_guid')
         try:
-            raw=self.plex.metadata(source['rating_key'])
+            raw=self._details(source['rating_key'])
             if raw.get('type')!=kind or guid and raw.get('guid')!=guid:
                 raise ContractError('Original Plex key now identifies a different entity')
             origin=dict(source='plex-current',original_key=key,resolved_key=str(raw['ratingKey']),verified_guid=guid)
@@ -285,7 +302,7 @@ class Resolver:
             identities={str(r['ratingKey']) for r in candidates}
             if len(identities)>1:raise ContractError('Ambiguous stable Plex identity; explicit reconciliation required')
             if identities:
-                raw=self.plex.metadata(next(iter(identities)))
+                raw=self._details(next(iter(identities)))
                 if raw.get('type')!=kind or (kind!='season' and raw.get('guid')!=guid):
                     raise ContractError('Replacement Plex identity verification failed')
                 if kind=='season':
@@ -298,7 +315,8 @@ class Resolver:
                     identity_rule='exact-stable-guid' if exact else 'verified-show-guid-and-season-index')
                 if not exact:origin.update(verified_show_guid=parent_origin['verified_guid'],season_number=source['season_number'])
             else:
-                raw=historical_raw(source,self.associations.get(key,{}))
+                associations = self.associations(key) if callable(self.associations) else self.associations.get(key, {})
+                raw=historical_raw(source,associations)
                 origin=dict(source='stored-library',original_key=key,resolved_key=None,verified_guid=None,
                     stored_guid=guid,source_limitations='Only library/captured-generation fields; associations may contain prior importer inheritance or stale tags')
         if not raw.get('title'):raise ContractError('Historical metadata has no recorded title')
@@ -325,7 +343,14 @@ class Resolver:
                     season,season_origin=self.get(parent)
                     if season.get('type')!='season':raise ContractError('Historical episode parent is not a season')
                     origins['season']=season_origin;raws['season']=safe_raw(season)
-        value=metadata(raw,show,season)
+        parent_context = None
+        if show:
+            cached = self.show_metadata.get(str(show_key))
+            if cached is None or cached[0] is not show:
+                cached = (show, show_context(show))
+                self.show_metadata[str(show_key)] = cached
+            parent_context = cached[1]
+        value=metadata(raw,show,season,normalized_show=parent_context)
         sources=[raw] if kind in ('movie','show') else [raw,show] if kind=='season' else [show,season,raw]
         reference={k:raw.get(k) for k in ('type','ratingKey','thumb','parentRatingKey','grandparentRatingKey')}
         reference['_poster_sources']=[{k:r.get(k) for k in ('type','ratingKey','thumb')} for r in sources if r]
