@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import anyio
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 import psycopg2
 from psycopg2.extensions import parse_dsn
 
@@ -133,11 +133,11 @@ class LibraryStatsMCPTests(unittest.TestCase):
         server = self.build()
         tools = anyio.run(server.list_tools)
         tool = next(t for t in tools if t.name == 'get_library_stats')
-        self.assertTrue(tool.annotations.readOnlyHint)
-        self.assertEqual(set(tool.inputSchema['properties']), {'since', 'until', 'media_type'})
-        enum = tool.inputSchema['properties']['media_type']['anyOf'][0]['enum']
+        self.assertTrue(tool.annotations.read_only_hint)
+        self.assertEqual(set(tool.input_schema['properties']), {'since', 'until', 'media_type'})
+        enum = tool.input_schema['properties']['media_type']['anyOf'][0]['enum']
         self.assertEqual(enum, ['movie', 'show', 'season', 'episode'])
-        self.assertIn('counts', tool.outputSchema['properties'])
+        self.assertIn('counts', tool.output_schema['properties'])
 
     def test_calls_rest_route_with_verified_identity_and_maps_response(self):
         server = self.build()
@@ -156,7 +156,7 @@ class LibraryStatsMCPTests(unittest.TestCase):
         self.assertEqual(calls, [('/api/agent/library/stats', {'params': {
             'since': SINCE.isoformat(), 'until': UNTIL.isoformat(),
         }})])
-        self.assertEqual(result[1], response().model_dump(mode='json'))
+        self.assertEqual(result.structured_content, response().model_dump(mode='json'))
         service.assert_called_once_with(since=SINCE, until=UNTIL, media_type=None)
         search.assert_not_called()
         token = mcp_server.mcp_auth_context.set(context)
@@ -175,7 +175,7 @@ class LibraryStatsMCPTests(unittest.TestCase):
                     self.call(server, args)
             service.assert_not_called()
             result = self.call(server, {}, context=None)
-            self.assertTrue(result.isError)
+            self.assertTrue(result.is_error)
             service.assert_not_called()
         with patch.object(agent_tools, 'get_library_stats', side_effect=HTTPException(400, 'since must be earlier than until')):
             with self.assertRaisesRegex(ToolError, 'HTTP 400.*since must be earlier than until'):

@@ -5,7 +5,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 import anyio
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
 from api.services import mcp_server
@@ -47,7 +47,7 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
             if str(resource.uri) == mcp_server.RECENT_ADDITIONS_WIDGET_URI
         )
 
-        self.assertEqual(resource.mimeType, "text/html;profile=mcp-app")
+        self.assertEqual(resource.mime_type, "text/html;profile=mcp-app")
         self.assertEqual(
             resource.meta["ui"]["csp"]["resourceDomains"],
             [CANONICAL_BASE_URL],
@@ -75,16 +75,16 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
             tool.meta["openai/outputTemplate"],
             mcp_server.RECENT_ADDITIONS_WIDGET_URI,
         )
-        self.assertTrue(tool.annotations.readOnlyHint)
-        self.assertFalse(tool.annotations.destructiveHint)
-        self.assertEqual(tool.inputSchema["required"], ["items"])
-        item_schema = tool.inputSchema["$defs"]["RecentAdditionRenderItem"]
+        self.assertTrue(tool.annotations.read_only_hint)
+        self.assertFalse(tool.annotations.destructive_hint)
+        self.assertEqual(tool.input_schema["required"], ["items"])
+        item_schema = tool.input_schema["$defs"]["RecentAdditionRenderItem"]
         self.assertEqual(item_schema["properties"]["rating_key"]["exclusiveMinimum"], 0)
         self.assertEqual(
-            set(tool.outputSchema["properties"]),
+            set(tool.output_schema["properties"]),
             {"items", "count", "days"},
         )
-        self.assertEqual(tool.outputSchema["required"], ["items", "count"])
+        self.assertEqual(tool.output_schema["required"], ["items", "count"])
 
     def test_render_item_input_validation_rejects_invalid_rating_keys(self):
         for invalid_rating_key in (0, -1, True, "37921"):
@@ -113,11 +113,11 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
             result = mcp_server.build_recent_additions_render_result([_item()], days=7)
 
         builder.assert_called_once_with(37921, width=180)
-        self.assertEqual(result.structuredContent["items"][0]["poster_url"], expected)
-        self.assertEqual(result.structuredContent["items"][0]["rating_key"], 37921)
-        self.assertEqual(result.structuredContent["items"][0]["title"], "Alien vs. Predator")
-        self.assertEqual(result.structuredContent["count"], 1)
-        self.assertEqual(result.structuredContent["days"], 7)
+        self.assertEqual(result.structured_content["items"][0]["poster_url"], expected)
+        self.assertEqual(result.structured_content["items"][0]["rating_key"], 37921)
+        self.assertEqual(result.structured_content["items"][0]["title"], "Alien vs. Predator")
+        self.assertEqual(result.structured_content["count"], 1)
+        self.assertEqual(result.structured_content["days"], 7)
         self.assertEqual(
             result.content[0].text,
             "Displaying 1 PlexIntel library additions from the past 7 days.",
@@ -129,7 +129,7 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
         with patch.object(mcp_server, "build_public_poster_url", return_value=expected):
             result = mcp_server.build_recent_additions_render_result([item])
 
-        self.assertEqual(result.structuredContent["items"][0]["poster_url"], expected)
+        self.assertEqual(result.structured_content["items"][0]["poster_url"], expected)
 
     def test_arbitrary_external_poster_host_is_rejected(self):
         item = _item(poster_url="https://attacker.example/poster.jpg")
@@ -159,8 +159,8 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
         ):
             result = mcp_server.build_recent_additions_render_result([movie, episode], days=7)
 
-        self.assertEqual(result.structuredContent["items"][0]["media_type"], "movie")
-        episode_payload = result.structuredContent["items"][1]
+        self.assertEqual(result.structured_content["items"][0]["media_type"], "movie")
+        episode_payload = result.structured_content["items"][1]
         self.assertEqual(episode_payload["show_title"], "Severance")
         self.assertEqual(episode_payload["season_number"], 3)
         self.assertEqual(episode_payload["episode_number"], 2)
@@ -178,7 +178,7 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
     def test_empty_result_has_structured_output_and_widget_empty_state(self):
         result = mcp_server.build_recent_additions_render_result([], days=7)
 
-        self.assertEqual(result.structuredContent, {"items": [], "count": 0, "days": 7})
+        self.assertEqual(result.structured_content, {"items": [], "count": 0, "days": 7})
         self.assertIn("Displaying 0 PlexIntel library additions", result.content[0].text)
         self.assertIn(
             "No recent library additions were supplied for this view.",
@@ -196,9 +196,9 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
         ):
             result = mcp_server.build_recent_additions_render_result(items, days=7)
 
-        self.assertEqual(result.structuredContent["count"], 37)
-        self.assertEqual(len(result.structuredContent["items"]), 37)
-        self.assertEqual(result.structuredContent["items"][-1]["title"], "Title 37")
+        self.assertEqual(result.structured_content["count"], 37)
+        self.assertEqual(len(result.structured_content["items"]), 37)
+        self.assertEqual(result.structured_content["items"][-1]["title"], "Title 37")
 
 
 if __name__ == "__main__":

@@ -3,15 +3,17 @@ from __future__ import annotations
 import anyio
 import base64
 import httpx
+import httpx2
 import json
 import logging
 import time
 import unittest
-from io import BytesIO
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
+from io import BytesIO
 from unittest.mock import patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from PIL import Image
@@ -98,8 +100,8 @@ class MCPServerTests(unittest.TestCase):
 
     async def _exercise_mcp_protocol(self):
         async with mcp_server.mcp_runtime.lifespan():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=self.http_app),
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=self.http_app),
                 base_url="http://testserver",
                 headers={"authorization": "Bearer test-mcp-token"},
                 follow_redirects=True,
@@ -107,7 +109,7 @@ class MCPServerTests(unittest.TestCase):
                 async with streamable_http_client(
                     "http://testserver/mcp",
                     http_client=client,
-                ) as (read, write, _get_session_id):
+                ) as (read, write):
                     async with ClientSession(read, write) as session:
                         initialize_result = await session.initialize()
                         tools_result = await session.list_tools()
@@ -201,8 +203,8 @@ class MCPServerTests(unittest.TestCase):
             "get_library_stats": {},
         }
         async with mcp_server.mcp_runtime.lifespan():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=self.http_app),
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=self.http_app),
                 base_url="http://testserver",
                 headers=headers,
                 follow_redirects=True,
@@ -210,7 +212,7 @@ class MCPServerTests(unittest.TestCase):
                 async with streamable_http_client(
                     "http://testserver/mcp",
                     http_client=client,
-                ) as (read, write, _get_session_id):
+                ) as (read, write):
                     async with ClientSession(read, write) as session:
                         initialize_result = await session.initialize()
                         tools_result = await session.list_tools()
@@ -223,8 +225,8 @@ class MCPServerTests(unittest.TestCase):
 
     async def _exercise_single_tool_call(self, name: str, arguments: dict, *, headers=None):
         async with mcp_server.mcp_runtime.lifespan():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=self.http_app),
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=self.http_app),
                 base_url="http://testserver",
                 headers=headers,
                 follow_redirects=True,
@@ -232,7 +234,7 @@ class MCPServerTests(unittest.TestCase):
                 async with streamable_http_client(
                     "http://testserver/mcp/",
                     http_client=client,
-                ) as (read, write, _get_session_id):
+                ) as (read, write):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         return await session.call_tool(name, arguments)
@@ -272,12 +274,12 @@ class MCPServerTests(unittest.TestCase):
                 )
         return initialize_response, initialized_response, tools_response
 
-    async def _raw_authenticated_tool_call(self, name: str, arguments: dict):
+    async def _raw_rpc(self, method, params, *, token="test-mcp-token"):
         payload = {
             "jsonrpc": "2.0",
-            "id": "native-poster",
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
+            "id": "raw-test",
+            "method": method,
+            "params": params,
         }
         async with mcp_server.mcp_runtime.lifespan():
             async with httpx.AsyncClient(
@@ -289,14 +291,14 @@ class MCPServerTests(unittest.TestCase):
                     "/mcp",
                     json=payload,
                     headers={
-                        "Authorization": "Bearer test-mcp-token",
+                        **({"Authorization": f"Bearer {token}"} if token else {}),
                         "Accept": "application/json, text/event-stream",
                         "MCP-Protocol-Version": "2025-11-25",
                     },
                 )
 
     async def _post_mcp_payload_variants(self, payload):
-        encoded = json.dumps(payload).encode("utf-8")
+        encoded = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
         headers = {
             "Authorization": "Bearer test-mcp-token",
             "Content-Type": "application/json",
@@ -460,7 +462,7 @@ class MCPServerTests(unittest.TestCase):
                                             ):
                                                 results = anyio.run(self._exercise_mcp_protocol)
 
-        self.assertTrue(results["initialize"].serverInfo.name)
+        self.assertTrue(results["initialize"].server_info.name)
         tool_names = {tool.name for tool in results["tools"].tools}
         self.assertEqual(
             tool_names,
@@ -482,17 +484,12 @@ class MCPServerTests(unittest.TestCase):
             },
         )
         for tool in results["tools"].tools:
-            self.assertTrue(tool.annotations.readOnlyHint, tool.name)
-            self.assertFalse(tool.annotations.destructiveHint, tool.name)
-            self.assertTrue(tool.annotations.idempotentHint, tool.name)
-            self.assertEqual(
-                tool.securitySchemes,
-                [{"type": "oauth2", "scopes": ["plexintel.read"]}],
-                tool.name,
-            )
+            self.assertTrue(tool.annotations.read_only_hint, tool.name)
+            self.assertFalse(tool.annotations.destructive_hint, tool.name)
+            self.assertTrue(tool.annotations.idempotent_hint, tool.name)
             self.assertFalse(tool.meta and "securitySchemes" in tool.meta, tool.name)
-        self.assertEqual(results["users"].structuredContent["items"][0]["username"], "jmnovak")
-        self.assertEqual(results["recommendations"].structuredContent["items"][0]["title"], "Arrival")
+        self.assertEqual(results["users"].structured_content["items"][0]["username"], "jmnovak")
+        self.assertEqual(results["recommendations"].structured_content["items"][0]["title"], "Arrival")
         mock_recommendations.assert_called_once_with(
             user="jmnovak",
             view="shows",
@@ -501,19 +498,19 @@ class MCPServerTests(unittest.TestCase):
             min_score=None,
             max_score=None,
         )
-        self.assertEqual(results["score"].structuredContent["rating_key"], 37641)
-        self.assertEqual(results["score"].structuredContent["score"], 0.8734)
+        self.assertEqual(results["score"].structured_content["rating_key"], 37641)
+        self.assertEqual(results["score"].structured_content["score"], 0.8734)
         mock_score.assert_called_once_with(user="jmnovak", rating_key=37641)
-        self.assertEqual(results["search"].structuredContent["items"][0]["rating_key"], 42)
-        self.assertEqual(results["item"].structuredContent["summary"], "Replicants.")
-        self.assertIsNone(results["poster"].structuredContent)
+        self.assertEqual(results["search"].structured_content["items"][0]["rating_key"], 42)
+        self.assertEqual(results["item"].structured_content["summary"], "Replicants.")
+        self.assertIsNone(results["poster"].structured_content)
         self.assertEqual(results["poster"].content[0].type, "text")
         self.assertEqual(
             results["poster"].content[0].text,
             "### Blade Runner 2049\n"
             "![Poster for Blade Runner 2049](https://plexintel.example.com/api/posters/42?w=240)",
         )
-        self.assertIsNone(results["gallery"].structuredContent)
+        self.assertIsNone(results["gallery"].structured_content)
         self.assertIn(
             "### Blade Runner 2049\n![Poster for Blade Runner 2049](https://plexintel.example.com/api/posters/42?w=180)",
             results["gallery"].content[0].text,
@@ -524,7 +521,7 @@ class MCPServerTests(unittest.TestCase):
             [item.type for item in results["native_poster"].content],
             ["text", "image"],
         )
-        self.assertEqual(results["native_poster"].content[1].mimeType, "image/png")
+        self.assertEqual(results["native_poster"].content[1].mime_type, "image/png")
         self.assertEqual(
             base64.b64decode(results["native_poster"].content[1].data, validate=True),
             _png_bytes(),
@@ -533,16 +530,16 @@ class MCPServerTests(unittest.TestCase):
             [item.type for item in results["native_gallery"].content],
             ["text", "image", "text", "image"],
         )
-        self.assertEqual(results["recent"].structuredContent["days"], 7)
-        self.assertEqual(results["recent"].structuredContent["items"][0]["title"], "Black Bag")
-        self.assertEqual(results["recent"].structuredContent["items"][0]["duration_formatted"], "00:00:00")
+        self.assertEqual(results["recent"].structured_content["days"], 7)
+        self.assertEqual(results["recent"].structured_content["items"][0]["title"], "Black Bag")
+        self.assertEqual(results["recent"].structured_content["items"][0]["duration_formatted"], "00:00:00")
         self.assertEqual(
             [content.type for content in results["recent_native"].content],
             ["text", "image"],
         )
-        self.assertEqual(results["recent_native"].structuredContent["days"], 7)
-        self.assertEqual(results["history"].structuredContent["results"][0]["title"], "Heat")
-        history_row = results["history"].structuredContent["results"][0]
+        self.assertEqual(results["recent_native"].structured_content["days"], 7)
+        self.assertEqual(results["history"].structured_content["results"][0]["title"], "Heat")
+        history_row = results["history"].structured_content["results"][0]
         self.assertEqual(history_row["player"], "TV")
         self.assertEqual(history_row["product_version"], "2")
         self.assertNotIn("ip_address", history_row)
@@ -566,8 +563,8 @@ class MCPServerTests(unittest.TestCase):
                 "get_library_stats", {"since": "2026-01-01T00:00:00Z"},
                 headers={"authorization": "Bearer test-mcp-token"},
             ))
-        self.assertFalse(result.isError)
-        self.assertEqual(result.structuredContent, payload.model_dump(mode="json"))
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.structured_content, payload.model_dump(mode="json"))
         query.assert_called_once_with(since=datetime(2026, 1, 1, tzinfo=timezone.utc),
                                       until=None, media_type=None)
 
@@ -614,7 +611,7 @@ class MCPServerTests(unittest.TestCase):
                 items=[{"rating_key": 42, "title": "From"}],
             )
 
-        self.assertIsNone(result.structuredContent)
+        self.assertIsNone(result.structured_content)
         self.assertIn(
             "### From\n![Poster for From](https://plexintel.example.com/api/posters/42?w=180)",
             result.content[0].text,
@@ -641,9 +638,9 @@ class MCPServerTests(unittest.TestCase):
             ):
                 result = mcp_server.build_poster_image_result(42)
 
-        self.assertFalse(result.isError)
-        self.assertFalse(result.structuredContent["found"])
-        self.assertEqual(result.structuredContent["title"], "Blade Runner 2049")
+        self.assertFalse(result.is_error)
+        self.assertFalse(result.structured_content["found"])
+        self.assertEqual(result.structured_content["title"], "Blade Runner 2049")
         self.assertEqual(result.content[0].type, "text")
         self.assertIn("Poster not found", result.content[0].text)
 
@@ -664,9 +661,9 @@ class MCPServerTests(unittest.TestCase):
             ):
                 result = mcp_server.build_poster_image_result(42)
 
-        self.assertTrue(result.isError)
-        self.assertFalse(result.structuredContent["found"])
-        self.assertEqual(result.structuredContent["error"], "Poster proxy is not configured.")
+        self.assertTrue(result.is_error)
+        self.assertFalse(result.structured_content["found"])
+        self.assertEqual(result.structured_content["error"], "Poster proxy is not configured.")
         self.assertIn("Unable to fetch poster", result.content[0].text)
 
     def test_native_single_poster_serializes_real_image_content_through_transport(self):
@@ -689,9 +686,9 @@ class MCPServerTests(unittest.TestCase):
                     return_value={"content": poster_bytes, "content_type": "image/jpeg"},
                 ) as fetch:
                     response = anyio.run(
-                        lambda: self._raw_authenticated_tool_call(
-                            "get_poster_image_native",
-                            {"rating_key": 42},
+                        lambda: self._raw_rpc(
+                            "tools/call",
+                            {"name": "get_poster_image_native", "arguments": {"rating_key": 42}},
                         )
                     )
 
@@ -756,7 +753,7 @@ class MCPServerTests(unittest.TestCase):
                     rating_keys=[11, 22, 33]
                 )
 
-        self.assertFalse(result.isError)
+        self.assertFalse(result.is_error)
         self.assertEqual(
             [item.type for item in result.content],
             ["text", "image", "text", "text", "image"],
@@ -767,11 +764,11 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(result.content[3].text, "Third (2003)\nShow")
         self.assertEqual(base64.b64decode(result.content[4].data), third_bytes)
         self.assertEqual(
-            [item["rating_key"] for item in result.structuredContent["items"]],
+            [item["rating_key"] for item in result.structured_content["items"]],
             [11, 22, 33],
         )
         self.assertEqual(
-            [item["found"] for item in result.structuredContent["items"]],
+            [item["found"] for item in result.structured_content["items"]],
             [True, False, True],
         )
 
@@ -785,11 +782,11 @@ class MCPServerTests(unittest.TestCase):
                 rating_keys=list(range(1, mcp_server.NATIVE_POSTER_GALLERY_MAX_ITEMS + 2))
             )
 
-        self.assertTrue(invalid_single.isError)
+        self.assertTrue(invalid_single.is_error)
         self.assertIn("positive integer", invalid_single.content[0].text)
-        self.assertTrue(invalid_gallery.isError)
+        self.assertTrue(invalid_gallery.is_error)
         self.assertIn("positive integer", invalid_gallery.content[0].text)
-        self.assertTrue(oversized_gallery.isError)
+        self.assertTrue(oversized_gallery.is_error)
         self.assertIn(
             f"limited to {mcp_server.NATIVE_POSTER_GALLERY_MAX_ITEMS}",
             oversized_gallery.content[0].text,
@@ -809,7 +806,7 @@ class MCPServerTests(unittest.TestCase):
             ):
                 result = mcp_server.build_poster_image_native_result(42)
 
-        self.assertTrue(result.isError)
+        self.assertTrue(result.is_error)
         self.assertIn(str(mcp_server.NATIVE_POSTER_MAX_BYTES), result.content[0].text)
         self.assertNotIn("x" * 100, str(result.model_dump()))
 
@@ -839,7 +836,7 @@ class MCPServerTests(unittest.TestCase):
         finally:
             mcp_server.logger.removeHandler(handler)
 
-        self.assertFalse(result.isError)
+        self.assertFalse(result.is_error)
         logged = "\n".join(records)
         self.assertNotIn(encoded, logged)
         self.assertNotIn(repr(poster_bytes), logged)
@@ -864,6 +861,36 @@ class MCPServerTests(unittest.TestCase):
             response = anyio.run(lambda: self._request("POST", "/mcp/", json=INITIALIZE_PAYLOAD))
 
         self.assertEqual(response.status_code, 404)
+
+    def test_application_lifespan_restarts_mcp_with_background_services_mocked(self):
+        from api import main
+
+        async def exercise():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://testserver",
+            ) as client:
+                for path in ("/mcp", "/mcp/"):
+                    async with main.app.router.lifespan_context(main.app):
+                        response = await client.post(
+                            path,
+                            headers={"Accept": "application/json, text/event-stream"},
+                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                        )
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(len(response.json()["result"]["tools"]), 14)
+                    self.assertIsNone(main.mcp_runtime._app)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()))
+            schema = stack.enter_context(patch.object(main, "ensure_app_schema"))
+            services = ("digest_scheduler", "pipeline_scheduler", "dimension_review_worker")
+            starts = [stack.enter_context(patch.object(main, f"start_{name}")) for name in services]
+            stops = [stack.enter_context(patch.object(main, f"stop_{name}")) for name in services]
+            anyio.run(exercise)
+            self.assertEqual(schema.call_count, 2)
+            for start, stop in zip(starts, stops):
+                self.assertEqual(start.call_count, 2)
+                self.assertEqual(stop.await_count, 2)
 
     def test_initialize_accepts_canonical_and_trailing_slash_paths_without_redirects(self):
         async def exercise_paths():
@@ -1003,7 +1030,7 @@ class MCPServerTests(unittest.TestCase):
         self.assertIn("no_slash_alias=True", logs[0])
         self.assertNotIn("test-secret", logs[0])
 
-    def test_access_control_passes_original_receive_to_fastmcp_without_preconsuming_body(self):
+    def test_access_control_passes_original_receive_to_mcp_without_preconsuming_body(self):
         captured = {"receive_calls": 0}
 
         async def downstream(_scope, receive, send):
@@ -1060,22 +1087,22 @@ class MCPServerTests(unittest.TestCase):
         ):
             initialize_result, tools_result, _ = anyio.run(self._exercise_unauthenticated_protocol)
 
-        self.assertTrue(initialize_result.serverInfo.name)
+        self.assertTrue(initialize_result.server_info.name)
         self.assertIn(mcp_server.WATCH_HISTORY_INSTRUCTIONS, initialize_result.instructions)
         history_tool = next(tool for tool in tools_result.tools if tool.name == "get_watch_history")
         self.assertIn("EVERY username", history_tool.description)
         self.assertIn("NEVER all users", history_tool.description)
-        self.assertFalse(history_tool.inputSchema["properties"]["engaged_only"]["default"])
-        self.assertIn("next_offset", history_tool.outputSchema["properties"])
-        self.assertIn("offset", history_tool.inputSchema["properties"])
-        self.assertFalse(history_tool.inputSchema["properties"]["include_metadata"]["default"])
-        self.assertEqual(history_tool.inputSchema["properties"]["limit"]["default"], 50)
-        self.assertEqual(history_tool.inputSchema["properties"]["limit"]["maximum"], 200)
-        self.assertIn("since", history_tool.inputSchema["properties"])
-        self.assertIn("until", history_tool.inputSchema["properties"])
+        self.assertFalse(history_tool.input_schema["properties"]["engaged_only"]["default"])
+        self.assertIn("next_offset", history_tool.output_schema["properties"])
+        self.assertIn("offset", history_tool.input_schema["properties"])
+        self.assertFalse(history_tool.input_schema["properties"]["include_metadata"]["default"])
+        self.assertEqual(history_tool.input_schema["properties"]["limit"]["default"], 50)
+        self.assertEqual(history_tool.input_schema["properties"]["limit"]["maximum"], 200)
+        self.assertIn("since", history_tool.input_schema["properties"])
+        self.assertIn("until", history_tool.input_schema["properties"])
         for field in ("player", "platform", "device"):
-            self.assertIn(field, history_tool.inputSchema["properties"])
-        definitions = history_tool.outputSchema["$defs"]
+            self.assertIn(field, history_tool.input_schema["properties"])
+        definitions = history_tool.output_schema["$defs"]
         for name in ("CompactWatchHistoryItem", "WatchHistoryItem"):
             fields = definitions[name]["properties"]
             self.assertIn("product_version", fields)
@@ -1103,13 +1130,6 @@ class MCPServerTests(unittest.TestCase):
             "get_watch_history",
         }
         self.assertEqual({tool.name for tool in tools_result.tools}, expected_tools)
-        for tool in tools_result.tools:
-            self.assertEqual(
-                tool.securitySchemes,
-                [{"type": "oauth2", "scopes": ["plexintel.read"]}],
-                tool.name,
-            )
-            self.assertNotIn("noauth", str(tool.securitySchemes).lower(), tool.name)
 
     def test_raw_tools_list_serializes_oauth_security_schemes_at_top_level(self):
         with patch.object(
@@ -1120,6 +1140,9 @@ class MCPServerTests(unittest.TestCase):
             initialize_response, initialized_response, tools_response = anyio.run(
                 self._raw_unauthenticated_tools_list
             )
+            authenticated = anyio.run(self._raw_rpc, "tools/list", {})
+            # SDK 2.x also drops unknown fields on the client. Inspect JSON before parsing as Tool.
+            self.assertEqual(authenticated.json()["result"]["tools"], tools_response.json()["result"]["tools"])
 
         self.assertEqual(initialize_response.status_code, 200)
         self.assertIn(initialized_response.status_code, (200, 202))
@@ -1150,10 +1173,32 @@ class MCPServerTests(unittest.TestCase):
                 [{"type": "oauth2", "scopes": ["plexintel.read"]}],
                 tool["name"],
             )
+            self.assertEqual(tool["inputSchema"]["title"], f"mcp_{tool['name']}Arguments")
+            self.assertEqual(tool["annotations"], {
+                "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+            })
             self.assertNotIn("noauth", str(tool["securitySchemes"]).lower(), tool["name"])
             self.assertNotIn("securitySchemes", tool.get("_meta") or {}, tool["name"])
 
         tools_by_name = {tool["name"]: tool for tool in tools}
+        expected_outputs = {
+            "get_library_stats": mcp_server.LibraryStatsResponse,
+            "list_users": AgentUsersResponse,
+            "get_recommendations": AgentRecommendationsResponse,
+            "get_recommendation_score": AgentRecommendationScore,
+            "search_library": LibrarySearchResponse,
+            "get_library_item": LibraryItem,
+            "get_recent_library_additions": RecentLibraryAdditionsResponse,
+            "render_recent_library_additions": mcp_server.RecentAdditionsRenderResponse,
+            "get_watch_history": WatchHistoryResponse,
+        }
+        self.assertEqual({t["name"] for t in tools if "outputSchema" in t}, set(expected_outputs))
+        for name, model in expected_outputs.items():
+            schema = tools_by_name[name]["outputSchema"]
+            self.assertEqual(schema, model.model_json_schema(by_alias=True), name)
+        widget = tools_by_name["render_recent_library_additions"]["_meta"]
+        self.assertEqual(widget["ui"]["resourceUri"], mcp_server.RECENT_ADDITIONS_WIDGET_URI)
+        self.assertEqual(widget["openai/outputTemplate"], mcp_server.RECENT_ADDITIONS_WIDGET_URI)
         single_schema = tools_by_name["get_poster_image_native"]["inputSchema"]
         self.assertEqual(single_schema["required"], ["rating_key"])
         self.assertEqual(single_schema["properties"]["rating_key"]["type"], "integer")
@@ -1177,6 +1222,197 @@ class MCPServerTests(unittest.TestCase):
                 "added_at",
             }.issubset(gallery_item_schema["properties"])
         )
+
+    def test_modern_discovery_uses_configured_scopes_and_preserves_envelope(self):
+        async def discover():
+            async with mcp_server.mcp_runtime.lifespan():
+                return await self._request(
+                    "POST", "/mcp/",
+                    headers={
+                        "Accept": "application/json, text/event-stream",
+                        "MCP-Protocol-Version": "2026-07-28",
+                        "MCP-Method": "tools/list",
+                    },
+                    json={
+                        "jsonrpc": "2.0", "id": 7, "method": "tools/list",
+                        "params": {"_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        }},
+                    },
+                )
+
+        oauth = mcp_server.MCPOAuthSettings(None, None, "email", required_scopes=("scope.a", "scope.b"))
+        with (
+            patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()),
+            patch.object(mcp_server, "get_mcp_oauth_settings", return_value=oauth),
+        ):
+            response = anyio.run(discover)
+
+        self.assertEqual(response.status_code, 200)
+        result = response.json()["result"]
+        self.assertEqual(result["resultType"], "complete")
+        self.assertIn("io.modelcontextprotocol/serverInfo", result["_meta"])
+        self.assertEqual(len(result["tools"]), 14)
+        for tool in result["tools"]:
+            self.assertEqual(tool["securitySchemes"], [{"type": "oauth2", "scopes": ["scope.a", "scope.b"]}])
+
+    def test_raw_client_error_retains_safe_service_message(self):
+        with (
+            patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()),
+            patch.object(mcp_server, "get_agent_library_item", side_effect=HTTPException(404, "Item not found")),
+        ):
+            response = anyio.run(self._raw_rpc, "tools/call", {
+                "name": "get_library_item", "arguments": {"rating_key": 42}
+            })
+
+        result = response.json()["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("404: Item not found", result["content"][0]["text"])
+        self.assertNotIn("structuredContent", result)
+
+    def test_raw_service_errors_preserve_guidance_without_echoing_details(self):
+        cases = [
+            ("get_recent_library_additions", {"days": 0}, "400: days must be >= 1"),
+            ("get_recommendations", {"user": "viewer", "view": "private-sentinel"}, "Unsupported view. Choose"),
+            ("get_library_stats", {"since": "2026-05-02", "until": "2026-05-01"}, "since must be earlier"),
+        ]
+        with (
+            patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()),
+            self.assertLogs(level="INFO") as logs,
+        ):
+            for name, arguments, guidance in cases:
+                with self.subTest(tool=name):
+                    response = anyio.run(self._raw_rpc, "tools/call", {"name": name, "arguments": arguments})
+                    result = response.json()["result"]
+                    self.assertTrue(result["isError"])
+                    self.assertIn(guidance, result["content"][0]["text"])
+                    self.assertNotIn("private-sentinel", response.text)
+        self.assertNotIn("private-sentinel", "\n".join(logs.output))
+
+    def test_raw_http_errors_and_crashes_keep_diagnostics_private(self):
+        from api.routes import agent_tools
+
+        services = [
+            ("get_library_item", {"rating_key": 42}, mcp_server, "get_agent_library_item"),
+            ("get_library_stats", {}, agent_tools, "get_library_stats"),
+            ("get_poster_image", {"rating_key": 42}, mcp_server, "fetch_poster_image_for_rating_key"),
+        ]
+        for name, arguments, owner, function in services:
+            for error in (
+                HTTPException(400, "private-sentinel"),
+                HTTPException(422, {"message": "private-sentinel"}),
+                HTTPException(500, {"incident": "private-sentinel", "message": "private-sentinel"}),
+                RuntimeError("private-sentinel"),
+            ):
+                with self.subTest(tool=name, error=type(error).__name__, status=getattr(error, "status_code", None)):
+                    metadata = patch.object(
+                        mcp_server, "get_agent_library_item", side_effect=HTTPException(404, "private-sentinel")
+                    ) if name == "get_poster_image" else nullcontext()
+                    with (
+                        patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()),
+                        metadata,
+                        patch.object(owner, function, side_effect=error) as service,
+                        self.assertLogs(level="INFO") as logs,
+                    ):
+                        response = anyio.run(self._raw_rpc, "tools/call", {"name": name, "arguments": arguments})
+                    service.assert_called_once()
+                    result = response.json()["result"]
+                    self.assertTrue(result["isError"])
+                    self.assertNotIn("private-sentinel", response.text)
+                    self.assertNotIn("private-sentinel", "\n".join(logs.output))
+                    message = result["content"][0]["text"]
+                    if isinstance(error, HTTPException):
+                        self.assertIn(f"HTTP {error.status_code}", message)
+                        if error.status_code < 500:
+                            continue
+                    self.assertRegex(message, r"incident [0-9a-f]{12}")
+                    incident = message.split("incident ")[1][:12]
+                    diagnostics = "\n".join(r.getMessage() for r in logs.records if r.levelno >= logging.ERROR)
+                    self.assertIn(f"incident={incident}", diagnostics)
+                    self.assertIn(f"tool={name}", diagnostics)
+                    self.assertIn(f"exception_class={type(error).__name__}", diagnostics)
+                    self.assertRegex(diagnostics, r"stack=.+[.]py:[0-9]+ ")
+                    if name == "get_library_stats" and isinstance(error, RuntimeError):
+                        self.assertIn(f"Agent REST request failed incident={incident}", diagnostics)
+
+    def test_widget_request_limit_on_both_paths(self):
+        payload = {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "render_recent_library_additions", "arguments": {"items": [], "days": 7}},
+        }
+        limit = 4 * 1024 * 1024
+        with (
+            patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()),
+            patch.object(mcp_server, "build_recent_additions_render_result",
+                         wraps=mcp_server.build_recent_additions_render_result) as render,
+        ):
+            for size in (limit, limit + 1):
+                # Trailing JSON whitespace isolates the byte boundary from item validation.
+                raw = json.dumps(payload).encode().ljust(size)
+                for path, streamed, response, _ in anyio.run(self._post_mcp_payload_variants, raw):
+                    with self.subTest(size=size, path=path, streamed=streamed):
+                        if size == limit:
+                            self.assertEqual(response.status_code, 200)
+                            self.assertFalse(response.json()["result"]["isError"])
+                        else:
+                            self.assertEqual(response.status_code, 413)
+        self.assertEqual(render.call_count, 4)
+
+    def test_raw_tool_auth_challenge_and_user_isolation(self):
+        async def history(token, arguments):
+            response = await self._raw_rpc(
+                "tools/call", {"name": "get_watch_history", "arguments": arguments}, token=token
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["id"], "raw-test")
+            return response.json()["result"]
+
+        mapped = MCPAuthContext("jwt", plex_username="viewer")
+        unmapped = MCPAuthContext("jwt", email="unmapped@example.test")
+        with (
+            patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings(auth_mode="jwt")),
+            patch.object(mcp_server, "validate_bearer_token") as validate,
+            patch.object(mcp_server, "get_agent_watch_history") as service,
+        ):
+            validate.return_value = mcp_server.MCPTokenValidation(mcp_server.MCPTokenStatus.UNMAPPED_EMAIL, unmapped)
+            for token in (None, "unmapped.jwt.token"):
+                result = anyio.run(history, token, {"user": "other"})
+                self.assertTrue(result["isError"])
+                self.assertNotIn("structuredContent", result)
+                self.assertEqual(result["content"], [{"type": "text", "text": "Authentication required."}])
+                self.assertEqual(result["_meta"]["mcp/www_authenticate"], [
+                    'Bearer resource_metadata="https://plexintel.kabolly.com/.well-known/oauth-protected-resource", '
+                    'scope="plexintel.read", error="insufficient_scope", '
+                    'error_description="Sign in to PlexIntel to continue"'
+                ])
+            validate.return_value = mcp_server.MCPTokenValidation(mcp_server.MCPTokenStatus.VALID, mapped)
+            denied = anyio.run(history, "mapped.jwt.token", {"user": "other"})
+            self.assertTrue(denied["isError"])
+            self.assertIn("Not authorized", denied["content"][0]["text"])
+            self.assertNotIn("structuredContent", denied)
+            service.assert_not_called()
+            service.return_value = WatchHistoryResponse(user="viewer", count=0, engaged_only=False, results=[])
+            allowed = anyio.run(history, "mapped.jwt.token", {})
+            self.assertFalse(allowed["isError"])
+            self.assertEqual(allowed["structuredContent"], service.return_value.model_dump(mode="json"))
+            self.assertEqual(service.call_args.kwargs["user"], "viewer")
+
+    def test_raw_widget_resource_and_render_result(self):
+        uri = mcp_server.RECENT_ADDITIONS_WIDGET_URI
+        with patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()):
+            resources = anyio.run(self._raw_rpc, "resources/list", {}).json()["result"]["resources"]
+            widget = next(resource for resource in resources if resource["uri"] == uri)
+            self.assertEqual(widget["mimeType"], mcp_server.RECENT_ADDITIONS_WIDGET_MIME_TYPE)
+            self.assertEqual(widget["_meta"]["ui"]["csp"]["resourceDomains"], [mcp_server.RECENT_ADDITIONS_POSTER_ORIGIN])
+            content = anyio.run(self._raw_rpc, "resources/read", {"uri": uri}).json()["result"]["contents"][0]
+            self.assertEqual(content["mimeType"], widget["mimeType"])
+            self.assertEqual(content["text"], mcp_server._read_recent_additions_widget())
+            result = anyio.run(self._raw_rpc, "tools/call", {
+                "name": "render_recent_library_additions", "arguments": {"items": [], "days": 7}
+            }).json()["result"]
+            self.assertFalse(result["isError"])
+            self.assertEqual(result["structuredContent"], {"items": [], "count": 0, "days": 7})
 
     def test_unauthenticated_calls_to_every_tool_return_native_oauth_error_without_data_access(self):
         protected_functions = (
@@ -1211,7 +1447,7 @@ class MCPServerTests(unittest.TestCase):
 
         self.assertEqual(len(call_results), 14)
         for tool_name, result in call_results.items():
-            self.assertTrue(result.isError, tool_name)
+            self.assertTrue(result.is_error, tool_name)
             self.assertEqual(result.content[0].text, "Authentication required.", tool_name)
             challenge = result.meta["mcp/www_authenticate"][0]
             self.assertIn(
@@ -1259,8 +1495,8 @@ class MCPServerTests(unittest.TestCase):
                         "get_watch_history", {"user": username, "offset": 200},
                         headers={"Authorization": "Bearer test-mcp-token"},
                     ))
-                    self.assertFalse(result.isError)
-                    self.assertEqual(result.structuredContent["user"], username)
+                    self.assertFalse(result.is_error)
+                    self.assertEqual(result.structured_content["user"], username)
                     history.assert_called_with(
                         user=username, limit=50, engaged_only=False, offset=200,
                         since=None, until=None, include_metadata=False,
@@ -1287,8 +1523,8 @@ class MCPServerTests(unittest.TestCase):
                             },
                             headers={"Authorization": "Bearer test-mcp-token"},
                         ))
-                    self.assertFalse(result.isError)
-                    row = result.structuredContent["results"][0]
+                    self.assertFalse(result.is_error)
+                    row = result.structured_content["results"][0]
                     self.assertEqual(METADATA_FIELDS.issubset(row), enriched)
                     if not enriched:
                         self.assertTrue(METADATA_FIELDS.isdisjoint(row))
@@ -1308,7 +1544,7 @@ class MCPServerTests(unittest.TestCase):
                         "get_watch_history", {"user": "jmnovak", **arguments},
                         headers={"Authorization": "Bearer test-mcp-token"},
                     ))
-                    self.assertTrue(result.isError)
+                    self.assertTrue(result.is_error)
                 history.assert_not_called()
 
     def test_resolve_mcp_user_auto_scopes_jwt_identity(self):
@@ -1411,7 +1647,7 @@ class MCPServerTests(unittest.TestCase):
                                 )
                             )
 
-                self.assertTrue(result.isError)
+                self.assertTrue(result.is_error)
                 self.assertIn('error="insufficient_scope"', result.meta["mcp/www_authenticate"][0])
                 data_access.assert_not_called()
 
@@ -1463,8 +1699,8 @@ class MCPServerTests(unittest.TestCase):
                         )
                     )
 
-        self.assertFalse(result.isError)
-        self.assertEqual(result.structuredContent["items"][0]["username"], "jmnovak")
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.structured_content["items"][0]["username"], "jmnovak")
         data_access.assert_called_once_with(username=None, friendly_name=None, limit=200, offset=0)
 
     def test_mcp_jwt_or_static_falls_back_to_static_key(self):

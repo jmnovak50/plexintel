@@ -3,24 +3,32 @@ from __future__ import annotations
 import base64
 import hmac
 import logging
+import re
 import time
+import traceback
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Any, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from mcp.server.fastmcp import FastMCP
+from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, Icon, ImageContent, TextContent, Tool as MCPTool, ToolAnnotations
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from PIL import Image
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter
+from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -231,7 +239,11 @@ class NativePosterGalleryItem(BaseModel):
     )
 
 
-class MCPUserAccessError(ValueError):
+class MCPInputError(ToolError, ValueError):
+    """Expected input errors are safe to report to callers of tools and helpers."""
+
+
+class MCPUserAccessError(MCPInputError):
     pass
 
 
@@ -339,77 +351,76 @@ def _mcp_auth_required_result() -> CallToolResult:
     )
     return CallToolResult(
         content=[TextContent(type="text", text="Authentication required.")],
-        **{"_meta": {"mcp/www_authenticate": [challenge]}},
-        isError=True,
+        meta={"mcp/www_authenticate": [challenge]},
+        is_error=True,
     )
 
 
-class PlexIntelFastMCP(FastMCP):
-    """FastMCP with support for ChatGPT's top-level tool security extension.
+def _client_error_message(name: str, status: int, detail: Any) -> str:
+    # HTTPException.detail is arbitrary service data, even for a 4xx.
+    if status == 400 and isinstance(detail, str) and detail in {
+        "days must be >= 1",
+        "Invalid user pagination",
+        "Invalid watch-history pagination",
+        "since must be earlier than until",
+        "media_type must be movie, show, season, or episode",
+        "Time bounds inside a repeated daylight-saving hour cannot be resolved from library timestamps",
+    }:
+        return detail
+    if (
+        name == "get_recommendations" and status == 400
+        and isinstance(detail, str) and detail.startswith("Unsupported view:")
+    ):
+        return "Unsupported view. Choose all, movies, shows, seasons, or episodes."
+    if status == 404 and name == "get_recommendation_score":
+        return "No recommendation score found for the requested user and rating_key."
+    if status == 404 and name == "get_library_item":
+        return "Item not found"
+    try:
+        return HTTPStatus(status).phrase
+    except ValueError:
+        return "Request rejected"
 
-    MCP SDK 1.27 does not expose ``securitySchemes`` through ``FastMCP.tool``,
-    but its protocol ``Tool`` model intentionally permits extension fields.
-    Keep registration and response serialization inside the SDK while promoting
-    the registered schemes onto that protocol model.
-    """
 
-    def __init__(self, *args: Any, **kwargs: Any):
-        super().__init__(*args, **kwargs)
-        self._tool_security_schemes: dict[str, list[dict[str, Any]]] = {}
-        self._tool_output_schemas: dict[str, dict[str, Any]] = {}
+def _tool_failure_message(name: str, cause: BaseException) -> str:
+    status = None
+    prefix = f"Error executing tool {name}"
+    if isinstance(cause, HTTPException):
+        status = cause.status_code
+        prefix += f": HTTP {status}"
+        if 400 <= status < 500:
+            return f"{prefix}: {_client_error_message(name, status, cause.detail)}"
 
-    def set_tool_output_schema(self, name: str, schema: dict[str, Any]) -> None:
-        """Attach an explicit protocol output schema to a registered FastMCP tool."""
-        self._tool_output_schemas[name] = schema
+    # Retain the REST incident for correlation. Log stack locations without
+    # exception text, source lines or locals, which can contain private data.
+    incident = None
+    if status == 500 and isinstance(cause, HTTPException) and isinstance(cause.detail, dict):
+        if cause.detail.get("message") in ("Request could not be completed", "Watch history is temporarily unavailable"):
+            incident = cause.detail.get("incident")
+    if not isinstance(incident, str) or not re.fullmatch(r"[0-9a-f]{12}", incident):
+        incident = uuid.uuid4().hex[:12]
+    stack = " > ".join(
+        f"{Path(frame.f_code.co_filename).name}:{line} {frame.f_code.co_name}"
+        for frame, line in traceback.walk_tb(cause.__traceback__)
+    )
+    logger.error(
+        "MCP tool failure incident=%s tool=%s status=%s exception_class=%s stack=%s",
+        incident, name, status, type(cause).__name__, stack,
+    )
+    return f"{prefix}: Request could not be completed (incident {incident})"
 
-    def tool(
-        self,
-        name: str | None = None,
-        title: str | None = None,
-        description: str | None = None,
-        annotations: ToolAnnotations | None = None,
-        icons: list[Icon] | None = None,
-        meta: dict[str, Any] | None = None,
-        structured_output: bool | None = None,
-        *,
-        security_schemes: list[dict[str, Any]] | None = None,
-    ) -> Callable[[Any], Any]:
-        register = super().tool(
-            name=name,
-            title=title,
-            description=description,
-            annotations=annotations,
-            icons=icons,
-            meta=meta,
-            structured_output=structured_output,
-        )
 
-        def decorator(fn: Any) -> Any:
-            registered = register(fn)
-            if security_schemes is not None:
-                tool_name = name or fn.__name__
-                self._tool_security_schemes[tool_name] = [dict(scheme) for scheme in security_schemes]
-            return registered
+class PlexIntelMCPServer(MCPServer):
+    """Enforce the same identity check for protocol and direct tool calls."""
 
-        return decorator
-
-    async def list_tools(self) -> list[MCPTool]:
-        tools = await super().list_tools()
-        discovered_tools = []
-        for tool in tools:
-            updates: dict[str, Any] = {}
-            if tool.name in self._tool_security_schemes:
-                updates["securitySchemes"] = self._tool_security_schemes[tool.name]
-            if tool.name in self._tool_output_schemas:
-                updates["outputSchema"] = self._tool_output_schemas[tool.name]
-            discovered_tools.append(tool.model_copy(update=updates, deep=True) if updates else tool)
-        return discovered_tools
-
-    async def call_tool(self, name: str, arguments: dict[str, Any]):
-        context = get_current_mcp_auth_context()
-        if context is None or (context.auth_method == "jwt" and not context.plex_username):
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None):
+        auth = get_current_mcp_auth_context()
+        if auth is None or (auth.auth_method == "jwt" and not auth.plex_username):
             return _mcp_auth_required_result()
-        return await super().call_tool(name, arguments)
+        try:
+            return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError as exc:
+            raise ToolError(_tool_failure_message(name, exc.__cause__ or exc)) from None
 
 
 def _extract_bearer_token(authorization: str | None) -> str | None:
@@ -479,7 +490,7 @@ def build_recent_additions_render_result(
             width=RECENT_ADDITIONS_POSTER_WIDTH,
         )
         if item.poster_url is not None and item.poster_url != canonical_url:
-            raise ValueError(
+            raise MCPInputError(
                 "poster_url must be omitted or match PlexIntel's public poster URL "
                 f"for rating_key {item.rating_key}."
             )
@@ -501,7 +512,7 @@ def build_recent_additions_render_result(
                 ),
             )
         ],
-        structuredContent=payload.model_dump(mode="json"),
+        structured_content=payload.model_dump(mode="json"),
     )
 
 
@@ -513,8 +524,11 @@ def build_poster_image_result(rating_key: int) -> CallToolResult:
         item = get_agent_library_item(rating_key=rating_key)
         title = item.title
         media_type = item.media_type
-    except Exception:
-        logger.info("MCP poster metadata lookup failed for rating_key=%s", rating_key, exc_info=True)
+    except Exception as exc:
+        logger.info(
+            "MCP poster metadata lookup failed for rating_key=%s exception_class=%s",
+            rating_key, type(exc).__name__,
+        )
 
     metadata = {
         "rating_key": rating_key,
@@ -527,15 +541,18 @@ def build_poster_image_result(rating_key: int) -> CallToolResult:
     try:
         payload = fetch_poster_image_for_rating_key(rating_key)
     except Exception as exc:
+        message = "Poster proxy is not configured."
+        if not isinstance(exc, RuntimeError) or str(exc) != message:
+            message = _tool_failure_message("get_poster_image", exc)
         return CallToolResult(
             content=[
                 TextContent(
                     type="text",
-                    text=f"Unable to fetch poster for {display_title}: {exc}",
+                    text=f"Unable to fetch poster for {display_title}: {message}",
                 )
             ],
-            structuredContent={**metadata, "error": str(exc)},
-            isError=True,
+            structured_content={**metadata, "error": message},
+            is_error=True,
         )
 
     if not payload:
@@ -546,7 +563,7 @@ def build_poster_image_result(rating_key: int) -> CallToolResult:
                     text=f"Poster not found for {display_title}.",
                 )
             ],
-            structuredContent=metadata,
+            structured_content=metadata,
         )
 
     poster_payload = build_poster_markup_payload(
@@ -587,11 +604,11 @@ def build_poster_gallery_result(
                 item = get_agent_library_item(rating_key=entry["rating_key"])
                 title = title or item.title
                 media_type = media_type or item.media_type
-            except Exception:
+            except Exception as exc:
                 logger.info(
-                    "MCP gallery metadata lookup failed for rating_key=%s",
+                    "MCP gallery metadata lookup failed for rating_key=%s exception_class=%s",
                     entry["rating_key"],
-                    exc_info=True,
+                    type(exc).__name__,
                 )
         entry["title"] = title
         entry["media_type"] = media_type
@@ -614,7 +631,7 @@ class NativePosterError(ValueError):
 def _native_poster_error(message: str) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=message)],
-        isError=True,
+        is_error=True,
     )
 
 
@@ -762,11 +779,11 @@ def _hydrate_native_gallery_entry(entry: dict[str, Any]) -> dict[str, Any]:
     rating_key = hydrated["rating_key"]
     try:
         item = get_agent_library_item(rating_key=rating_key)
-    except Exception:
+    except Exception as exc:
         logger.info(
-            "MCP native gallery metadata lookup failed for rating_key=%s",
+            "MCP native gallery metadata lookup failed for rating_key=%s exception_class=%s",
             rating_key,
-            exc_info=True,
+            type(exc).__name__,
         )
         return hydrated
 
@@ -831,7 +848,7 @@ def _native_image_content(content: bytes, mime_type: str) -> ImageContent:
     return ImageContent(
         type="image",
         data=base64.b64encode(content).decode("ascii"),
-        mimeType=mime_type,
+        mime_type=mime_type,
     )
 
 
@@ -849,11 +866,11 @@ def build_poster_image_native_result(rating_key: int) -> CallToolResult:
         title = item.title
         media_type = item.media_type
         year = item.year
-    except Exception:
+    except Exception as exc:
         logger.info(
-            "MCP native poster metadata lookup failed for rating_key=%s",
+            "MCP native poster metadata lookup failed for rating_key=%s exception_class=%s",
             rating_key,
-            exc_info=True,
+            type(exc).__name__,
         )
 
     label = _native_poster_label(rating_key, title=title, year=year)
@@ -870,14 +887,14 @@ def build_poster_image_native_result(rating_key: int) -> CallToolResult:
         message = str(exc) if isinstance(exc, NativePosterError) else "Unable to fetch the poster."
         return CallToolResult(
             content=[TextContent(type="text", text=f"Poster unavailable for {label}: {message}")],
-            structuredContent={**metadata, "error": message},
-            isError=True,
+            structured_content={**metadata, "error": message},
+            is_error=True,
         )
 
     if poster is None:
         return CallToolResult(
             content=[TextContent(type="text", text=f"Poster unavailable for {label}.")],
-            structuredContent=metadata,
+            structured_content=metadata,
         )
 
     content, mime_type = poster
@@ -886,7 +903,7 @@ def build_poster_image_native_result(rating_key: int) -> CallToolResult:
             TextContent(type="text", text=f"Poster for {label}."),
             _native_image_content(content, mime_type),
         ],
-        structuredContent={**metadata, "found": True},
+        structured_content={**metadata, "found": True},
     )
 
 
@@ -987,7 +1004,7 @@ def build_poster_gallery_native_result(
 
     return CallToolResult(
         content=result_content,
-        structuredContent={"count": len(result_items), "items": result_items},
+        structured_content={"count": len(result_items), "items": result_items},
     )
 
 
@@ -1011,7 +1028,7 @@ def build_recent_library_additions_native_result(
                     text=f"No PlexIntel library additions found in the past {days} days.",
                 )
             ],
-            structuredContent={
+            structured_content={
                 "count": 0,
                 "items": [],
                 "days": days,
@@ -1039,8 +1056,8 @@ def build_recent_library_additions_native_result(
         items=native_items,
         dedupe_posters=dedupe_posters,
     )
-    if result.structuredContent is not None:
-        result.structuredContent.update(
+    if result.structured_content is not None:
+        result.structured_content.update(
             {
                 "days": days,
                 "media_type": media_type,
@@ -1279,7 +1296,7 @@ def _library_stats_mcp_principal() -> AgentPrincipal:
     return AgentPrincipal("mcp", context.plex_username, context.is_admin)
 
 
-def _build_mcp_server() -> FastMCP:
+def _build_mcp_server() -> MCPServer:
     from api.routes.agent_tools import router as agent_router
 
     # Existing tools share services directly; this tool needs the REST contract.
@@ -1302,27 +1319,40 @@ def _build_mcp_server() -> FastMCP:
     ]
     instructions = "\n\n".join(instruction_parts)
 
-    mcp = PlexIntelFastMCP(
-        server_name,
-        instructions=instructions,
-        stateless_http=True,
-        json_response=True,
-        streamable_http_path="/",
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-    )
-
     oauth_settings = get_mcp_oauth_settings()
+
+    async def describe_tool_security(ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
+        # The SDK validates core results against version-specific models inside
+        # call_next. Only the resulting wire dictionaries retain Apps extensions.
+        result = await call_next(ctx)
+        if ctx.method == "tools/list" and isinstance(result, dict):
+            for tool in result["tools"]:
+                tool["securitySchemes"] = [{"type": "oauth2", "scopes": list(oauth_settings.required_scopes)}]
+        return result
+
     tool_annotations = ToolAnnotations(
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     )
+    tools: list[Tool] = []
 
-    def oauth_tool_security_schemes() -> list[dict[str, Any]]:
-        return [{"type": "oauth2", "scopes": list(oauth_settings.required_scopes)}]
+    def tool(**options: Any):
+        def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+            registered = Tool.from_function(fn, annotations=tool_annotations, **options)
+            # MCP 2 strips generated titles. Use the same argument and result
+            # models as execution, with the full Pydantic schemas clients saw in 1.x.
+            metadata = registered.fn_metadata
+            registered.parameters = metadata.arg_model.model_json_schema(by_alias=True)
+            if metadata.output_model is not None:
+                metadata.output_schema = TypeAdapter(metadata.output_model).json_schema(by_alias=True)
+            tools.append(registered)
+            return fn
 
-    @mcp.tool(
+        return register
+
+    @tool(
         name="get_library_stats",
         description=(
             "Return exact database-aggregated library counts for movies, TV shows, seasons and episodes. "
@@ -1334,8 +1364,6 @@ def _build_mcp_server() -> FastMCP:
             "Format the structured results as Markdown/table/prose in the conversation as requested."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     async def mcp_get_library_stats(
         since: Optional[datetime] = None,
@@ -1350,32 +1378,11 @@ def _build_mcp_server() -> FastMCP:
         ) as client:
             response = await client.get("/api/agent/library/stats", params=params)
         if response.is_error:
-            raise ValueError(f"Library statistics API returned HTTP {response.status_code}: {response.json().get('detail')}")
+            # Use the same error boundary as tools that invoke services directly.
+            raise HTTPException(response.status_code, detail=response.json().get("detail"))
         return LibraryStatsResponse.model_validate(response.json())
 
-    @mcp.resource(
-        RECENT_ADDITIONS_WIDGET_URI,
-        name="recent-library-additions",
-        title="PlexIntel recent library additions",
-        description="Responsive PlexIntel poster table for finalized recent library additions.",
-        mime_type=RECENT_ADDITIONS_WIDGET_MIME_TYPE,
-        meta={
-            "ui": {
-                "prefersBorder": True,
-                "csp": {
-                    "resourceDomains": [RECENT_ADDITIONS_POSTER_ORIGIN],
-                },
-            },
-            "openai/widgetPrefersBorder": True,
-            "openai/widgetCSP": {
-                "resource_domains": [RECENT_ADDITIONS_POSTER_ORIGIN],
-            },
-        },
-    )
-    def recent_library_additions_widget() -> str:
-        return _read_recent_additions_widget()
-
-    @mcp.tool(
+    @tool(
         name="list_users",
         description=(
             "List PlexIntel users by username or friendly name to resolve named users. "
@@ -1383,8 +1390,6 @@ def _build_mcp_server() -> FastMCP:
             "next_offset, then call get_watch_history for EVERY returned username."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_list_users(
         username: Optional[str] = None,
@@ -1396,7 +1401,7 @@ def _build_mcp_server() -> FastMCP:
             username=username, friendly_name=friendly_name, limit=limit, offset=offset
         )
 
-    @mcp.tool(
+    @tool(
         name="get_recommendations",
         description=(
             "Fetch PlexIntel recommendations for the authenticated user. Use view='shows' for clean "
@@ -1411,8 +1416,6 @@ def _build_mcp_server() -> FastMCP:
             "Factual relationships do not explain or cause the predictive score."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_recommendations(
         user: Optional[str] = None,
@@ -1432,7 +1435,7 @@ def _build_mcp_server() -> FastMCP:
             max_score=max_score,
         )
 
-    @mcp.tool(
+    @tool(
         name="get_recommendation_score",
         description=(
             "Fetch the raw PlexIntel recommendation score for one user and one exact "
@@ -1442,8 +1445,6 @@ def _build_mcp_server() -> FastMCP:
             "Omit user to scope to the authenticated user."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_recommendation_score(
         user: Optional[str] = None,
@@ -1453,7 +1454,7 @@ def _build_mcp_server() -> FastMCP:
         resolved_user = _resolve_mcp_user(user)
         return get_agent_recommendation_score(user=resolved_user, rating_key=rating_key)
 
-    @mcp.tool(
+    @tool(
         name="search_library",
         description=(
             "Search the PlexIntel library catalog by free text. Results include rating_key values; "
@@ -1463,8 +1464,6 @@ def _build_mcp_server() -> FastMCP:
             "questions; those require watch history for every user returned by list_users."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_search_library(
         q: str,
@@ -1481,33 +1480,29 @@ def _build_mcp_server() -> FastMCP:
             limit=limit,
         )
 
-    @mcp.tool(
+    @tool(
         name="get_library_item",
         description=(
             "Fetch one PlexIntel library item by rating_key. Call get_poster_image with "
             "the same rating_key when the user asks to see its poster."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_library_item(rating_key: int) -> LibraryItem:
         return get_agent_library_item(rating_key=rating_key)
 
-    @mcp.tool(
+    @tool(
         name="get_poster_image",
         description=(
             "Return a plain text Markdown poster block for a PlexIntel library item by rating_key. "
             "Use this when the user asks to display, show, or view a movie or show poster. "
             "The final assistant response must paste the returned tool text exactly."
         ),
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_poster_image(rating_key: int) -> CallToolResult:
         return build_poster_image_result(rating_key)
 
-    @mcp.tool(
+    @tool(
         name="get_poster_gallery",
         description=(
             "Return a completed plain text Markdown poster gallery for multiple PlexIntel library items. "
@@ -1515,8 +1510,6 @@ def _build_mcp_server() -> FastMCP:
             "for recent additions or any response with several posters. The final assistant "
             "response must paste the returned tool text exactly."
         ),
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_poster_gallery(
         rating_keys: Optional[list[int]] = None,
@@ -1524,19 +1517,17 @@ def _build_mcp_server() -> FastMCP:
     ) -> CallToolResult:
         return build_poster_gallery_result(rating_keys=rating_keys, items=items)
 
-    @mcp.tool(
+    @tool(
         name="get_poster_image_native",
         description=(
             "Returns the selected poster as native MCP image content for direct display "
             "alongside the library-item metadata."
         ),
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_poster_image_native(rating_key: int) -> CallToolResult:
         return build_poster_image_native_result(rating_key)
 
-    @mcp.tool(
+    @tool(
         name="get_poster_gallery_native",
         description=(
             "Return up to 50 native MCP poster images in input order, with a concise metadata "
@@ -1546,8 +1537,6 @@ def _build_mcp_server() -> FastMCP:
             "statuses without failing the gallery. Set dedupe_posters=true to emit one image "
             "for episodes from the same show and season."
         ),
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_poster_gallery_native(
         rating_keys: Optional[list[int]] = None,
@@ -1564,7 +1553,7 @@ def _build_mcp_server() -> FastMCP:
             dedupe_posters=dedupe_posters,
         )
 
-    @mcp.tool(
+    @tool(
         name="get_recent_library_additions",
         description=(
             "Return recently added PlexIntel library items across the whole library. "
@@ -1574,8 +1563,6 @@ def _build_mcp_server() -> FastMCP:
             "when the user asks to see a poster."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_recent_library_additions(
         media_type: Optional[str] = None,
@@ -1584,7 +1571,7 @@ def _build_mcp_server() -> FastMCP:
     ) -> RecentLibraryAdditionsResponse:
         return get_recent_library_additions(media_type=media_type, days=days, limit=limit)
 
-    @mcp.tool(
+    @tool(
         name="get_recent_library_additions_native",
         description=(
             "Fetch recent PlexIntel library additions and return a ChatGPT-friendly native MCP "
@@ -1594,8 +1581,6 @@ def _build_mcp_server() -> FastMCP:
             "supports native MCP images. Set dedupe_posters=true to emit one image for episodes "
             "from the same show and season."
         ),
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_recent_library_additions_native(
         days: Annotated[int, Field(ge=1)] = 7,
@@ -1610,7 +1595,7 @@ def _build_mcp_server() -> FastMCP:
             dedupe_posters=dedupe_posters,
         )
 
-    @mcp.tool(
+    @tool(
         name="render_recent_library_additions",
         description=(
             "Render finalized recent PlexIntel library additions as a visual poster table or "
@@ -1620,27 +1605,20 @@ def _build_mcp_server() -> FastMCP:
             "gallery. For an individual-poster request, continue using the existing native poster "
             "tools when native MCP image content is appropriate."
         ),
-        annotations=tool_annotations,
         meta={
             "ui": {"resourceUri": RECENT_ADDITIONS_WIDGET_URI},
             "openai/outputTemplate": RECENT_ADDITIONS_WIDGET_URI,
             "openai/toolInvocation/invoking": "Preparing recent additions…",
             "openai/toolInvocation/invoked": "Recent additions ready.",
         },
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_render_recent_library_additions(
         items: list[RecentAdditionRenderItem],
         days: Annotated[int | None, Field(ge=1)] = None,
-    ) -> CallToolResult:
+    ) -> Annotated[CallToolResult, RecentAdditionsRenderResponse]:
         return build_recent_additions_render_result(items, days=days)
 
-    mcp.set_tool_output_schema(
-        "render_recent_library_additions",
-        RecentAdditionsRenderResponse.model_json_schema(),
-    )
-
-    @mcp.tool(
+    @tool(
         name="get_watch_history",
         description=(
             "Return compact Plex playback events for ONE user by default (50 per page; max 200). "
@@ -1664,8 +1642,6 @@ def _build_mcp_server() -> FastMCP:
             "viewers by username; distinguish playback counts, unique viewers, and ratings."
         ),
         structured_output=True,
-        annotations=tool_annotations,
-        security_schemes=oauth_tool_security_schemes(),
     )
     def mcp_get_watch_history(
         user: Annotated[
@@ -1698,35 +1674,63 @@ def _build_mcp_server() -> FastMCP:
             player=player, platform=platform, device=device,
         )
 
+    mcp = PlexIntelMCPServer(
+        server_name,
+        instructions=instructions,
+        tools=tools,
+        middleware=[describe_tool_security],
+    )
+
+    @mcp.resource(
+        RECENT_ADDITIONS_WIDGET_URI,
+        name="recent-library-additions",
+        title="PlexIntel recent library additions",
+        description="Responsive PlexIntel poster table for finalized recent library additions.",
+        mime_type=RECENT_ADDITIONS_WIDGET_MIME_TYPE,
+        meta={
+            "ui": {
+                "prefersBorder": True,
+                "csp": {
+                    "resourceDomains": [RECENT_ADDITIONS_POSTER_ORIGIN],
+                },
+            },
+            "openai/widgetPrefersBorder": True,
+            "openai/widgetCSP": {
+                "resource_domains": [RECENT_ADDITIONS_POSTER_ORIGIN],
+            },
+        },
+    )
+    def recent_library_additions_widget() -> str:
+        return _read_recent_additions_widget()
+
     return mcp
 
 
 class MCPServerRuntime:
     def __init__(self):
-        self._server: FastMCP | None = None
-        self._app: ASGIApp | None = None
-        self._session_manager = None
+        self._app: Starlette | None = None
 
-    def _build(self) -> None:
-        self._server = _build_mcp_server()
-        self._app = self._server.streamable_http_app()
-        self._session_manager = self._server.session_manager
+    def _build(self) -> Starlette:
+        return _build_mcp_server().streamable_http_app(
+            stateless_http=True,
+            json_response=True,
+            streamable_http_path="/",
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
 
-    def get_asgi_app(self) -> ASGIApp:
+    def get_asgi_app(self) -> Starlette:
         if self._app is None:
-            self._build()
+            self._app = self._build()
         return self._app
 
     @asynccontextmanager
     async def lifespan(self):
-        self._build()
+        app = self.get_asgi_app()
         try:
-            async with self._session_manager.run():
+            async with app.router.lifespan_context(app):
                 yield
         finally:
-            self._server = None
             self._app = None
-            self._session_manager = None
 
 
 mcp_runtime = MCPServerRuntime()

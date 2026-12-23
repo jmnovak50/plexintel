@@ -349,14 +349,6 @@ class MCPAuthTests(unittest.TestCase):
         public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.public_key))
         public_jwk["kid"] = "plexintel-test-key"
         jwks_response = {"keys": [public_jwk]}
-        captured_request = {}
-
-        def urlopen(request, *, timeout, context):
-            captured_request["request"] = request
-            captured_request["timeout"] = timeout
-            captured_request["context"] = context
-            return BytesIO(json.dumps(jwks_response).encode("utf-8"))
-
         fake_user = {
             "user_id": 7,
             "username": "mapped-user",
@@ -367,19 +359,20 @@ class MCPAuthTests(unittest.TestCase):
             "_fetch_jwks_uri",
             return_value="https://auth.kabolly.com/application/o/plexintel-chatgpt/jwks/",
         ):
-            with patch("jwt.jwks_client.urllib.request.urlopen", side_effect=urlopen) as fetch:
+            with patch("urllib.request.OpenerDirector.open", autospec=True) as fetch:
+                fetch.return_value = BytesIO(json.dumps(jwks_response).encode("utf-8"))
                 with patch.object(mcp_auth, "get_user_by_email", return_value=fake_user):
                     result = mcp_auth.validate_bearer_token(token, self.oauth_settings)
 
-        request = captured_request["request"]
+        fetch.assert_called_once()
+        _, request = fetch.call_args.args
         self.assertEqual(result.status, mcp_auth.MCPTokenStatus.VALID)
         self.assertEqual(result.context.plex_username, "mapped-user")
         self.assertEqual(request.full_url, "https://auth.kabolly.com/application/o/plexintel-chatgpt/jwks/")
         self.assertEqual(request.get_header("User-agent"), "PlexIntel/1.0")
         self.assertEqual(request.get_header("Accept"), "application/json")
-        self.assertEqual(captured_request["timeout"], 10)
-        self.assertIsNone(captured_request["context"])
-        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["timeout"], 10)
+        self.assertIsNone(mcp_auth._get_jwks_client(self.issuer).ssl_context)
 
 
 if __name__ == "__main__":

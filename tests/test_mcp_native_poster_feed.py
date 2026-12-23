@@ -46,10 +46,10 @@ class NativePosterFeedTests(unittest.TestCase):
     def test_native_gallery_of_one_returns_label_then_real_image_content(self):
         result = self._build_gallery([_movie_item(1)])
 
-        self.assertFalse(result.isError)
+        self.assertFalse(result.is_error)
         self.assertEqual([block.type for block in result.content], ["text", "image"])
         self.assertEqual(result.content[0].text, "Movie 1 (2001)\nMovie · Added Aug 9, 2026")
-        self.assertEqual(result.content[1].mimeType, "image/jpeg")
+        self.assertEqual(result.content[1].mime_type, "image/jpeg")
         self.assertEqual(base64.b64decode(result.content[1].data), self.poster_bytes)
         self.assertFalse(result.content[1].data.startswith("data:"))
         self.assertNotIn("![", result.content[0].text)
@@ -65,7 +65,7 @@ class NativePosterFeedTests(unittest.TestCase):
             [kind for _ in items for kind in ("text", "image")],
         )
         self.assertEqual(
-            [item["rating_key"] for item in result.structuredContent["items"]],
+            [item["rating_key"] for item in result.structured_content["items"]],
             list(range(1, 9)),
         )
 
@@ -90,13 +90,13 @@ class NativePosterFeedTests(unittest.TestCase):
             result = mcp_server.build_poster_gallery_native_result(items=items)
         elapsed = time.perf_counter() - started
 
-        self.assertFalse(result.isError)
-        self.assertEqual(result.structuredContent["count"], 40)
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.structured_content["count"], 40)
         self.assertEqual(len(result.content), 80)
         self.assertGreater(max_active, 1)
         self.assertLess(elapsed, 0.5)
         self.assertEqual(
-            [item["rating_key"] for item in result.structuredContent["items"]],
+            [item["rating_key"] for item in result.structured_content["items"]],
             list(range(1, 41)),
         )
 
@@ -106,9 +106,9 @@ class NativePosterFeedTests(unittest.TestCase):
             items=[_movie_item(index) for index in range(1, 52)]
         )
 
-        self.assertFalse(accepted.isError)
-        self.assertEqual(accepted.structuredContent["count"], 50)
-        self.assertTrue(rejected.isError)
+        self.assertFalse(accepted.is_error)
+        self.assertEqual(accepted.structured_content["count"], 50)
+        self.assertTrue(rejected.is_error)
         self.assertIn("limited to 50", rejected.content[0].text)
 
     def test_missing_poster_does_not_fail_or_reorder_gallery(self):
@@ -122,7 +122,7 @@ class NativePosterFeedTests(unittest.TestCase):
         with patch.object(mcp_server, "_fetch_native_poster", side_effect=fetch):
             result = mcp_server.build_poster_gallery_native_result(items=items)
 
-        self.assertFalse(result.isError)
+        self.assertFalse(result.is_error)
         self.assertEqual(
             [block.type for block in result.content],
             ["text", "image", "text", "text", "image"],
@@ -130,7 +130,7 @@ class NativePosterFeedTests(unittest.TestCase):
         self.assertIn("Movie 2", result.content[2].text)
         self.assertIn("Poster unavailable", result.content[2].text)
         self.assertEqual(
-            [item["found"] for item in result.structuredContent["items"]],
+            [item["found"] for item in result.structured_content["items"]],
             [True, False, True],
         )
 
@@ -253,8 +253,8 @@ class NativePosterFeedTests(unittest.TestCase):
             result.content[2].text,
             "Furious · S1E5 · Pick a Sticker\nEpisode · Added Aug 10, 2026",
         )
-        self.assertEqual(result.structuredContent["days"], 7)
-        self.assertEqual(result.structuredContent["count"], 2)
+        self.assertEqual(result.structured_content["days"], 7)
+        self.assertEqual(result.structured_content["count"], 2)
 
     def test_recent_additions_native_is_discoverable_with_valid_schema(self):
         async def discover():
@@ -263,17 +263,13 @@ class NativePosterFeedTests(unittest.TestCase):
 
         tools = anyio.run(discover)
         tool = next(tool for tool in tools if tool.name == "get_recent_library_additions_native")
-        properties = tool.inputSchema["properties"]
+        properties = tool.input_schema["properties"]
 
         self.assertEqual(set(properties), {"days", "media_type", "limit", "dedupe_posters"})
         self.assertEqual(properties["days"]["default"], 7)
         self.assertEqual(properties["limit"]["default"], 50)
         self.assertEqual(properties["limit"]["maximum"], 50)
-        self.assertTrue(tool.annotations.readOnlyHint)
-        self.assertEqual(
-            tool.securitySchemes,
-            [{"type": "oauth2", "scopes": ["plexintel.read"]}],
-        )
+        self.assertTrue(tool.annotations.read_only_hint)
 
 
 if __name__ == "__main__":

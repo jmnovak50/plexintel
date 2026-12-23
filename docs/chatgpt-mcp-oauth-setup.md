@@ -48,7 +48,7 @@ The last two items must be verified against the Authentik version in production.
 3. Select **Mixed Authentication** and the client-identification method configured in Authentik.
 4. Copy ChatGPT's displayed callback URL into Authentik's redirect-URI allowlist.
 5. Invoke a protected tool, complete Authentik login/consent when prompted, then refresh the app's tools.
-6. Confirm all nine tools appear as read-only and request `plexintel.read`.
+6. Confirm all 14 tools appear as read-only and request `plexintel.read`.
 
 PlexIntel intentionally permits unauthenticated MCP `initialize`, the required initialized notification, and `tools/list`. These responses contain only server capabilities, instructions, and tool names, descriptions, schemas, annotations, and OAuth metadata—never PlexIntel user or library data. Every listed data tool advertises OAuth with `plexintel.read`, and authentication is enforced before its handler can access PlexIntel services or the database.
 
@@ -82,6 +82,143 @@ curl -i -X POST https://plexintel.kabolly.com/mcp \
   -H "Authorization: Bearer $PLEXINTEL_TEST_ACCESS_TOKEN" \
   --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
 ```
+
+## MCP 2.4.1 discovery contract
+
+Inspect the **raw JSON-RPC response** to `tools/list`. Each entry in
+`result.tools` must carry the configured OAuth scopes at the top level. For
+the configuration above, the expected field is
+`"securitySchemes":[{"type":"oauth2","scopes":["plexintel.read"]}]`.
+There is no anonymous scheme or duplicate under `_meta`. Widget metadata
+stays under `_meta`. The OAuth challenge belongs to the protected tool's
+error result.
+
+OpenAI's [authentication guide](https://developers.openai.com/plugins/build/auth)
+shows per-tool declarations under `_meta`. Its [reference](https://developers.openai.com/plugins/reference)
+describes that location as a compatibility mirror. These examples support
+using the mirror but do not establish that removing the existing top-level
+field preserves account linking across clients. PlexIntel retains its tested
+wire format. The descriptor advertises policy. The access-control middleware,
+tool call guard and user resolver enforce it.
+
+The [SDK migration guide](https://py.sdk.modelcontextprotocol.io/v2/migration/)
+explains why extra fields disappear on both the server and typed clients.
+An extended tool can serialize by itself, but the standard list model uses
+the declared tool fields. Even if a custom list preserves the field, the
+[2.4.1 server runner](https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/runner.py)
+validates core results again against the protocol version. The server's
+`describe_tool_security` middleware awaits that validation and adds the
+extension to each resulting descriptor before JSON-RPC encoding. It leaves
+other methods, protocol envelopes and HTTP bodies alone. This public middleware
+API is provisional. Recheck raw discovery after every SDK upgrade.
+
+The SDK generates shorter schemas by default. PlexIntel uses the registered
+argument and result models to retain the original Pydantic titles, constraints,
+defaults and nested definitions. The widget declares its structured response
+through `Annotated[CallToolResult, RecentAdditionsRenderResponse]`. The FastAPI
+lifespan enters the SDK's Starlette lifespan once per start, and releases the
+app on shutdown. Do not start a second session manager.
+
+### Offline qualification on Birch
+
+On 2026-12-23, Python 3.13.5 with MCP and mcp-types 2.4.1 produced the following
+results using synthetic requests through the in-process ASGI mount. The
+first row captures the mechanical port with the old discovery logic. The
+1.29.0 comparison used the original handler signatures and response models
+from `fb1e3f0`. No production traffic was sampled.
+
+| Raw discovery | Tools | Top-level OAuth declarations | Output schemas |
+|---|---:|---:|---:|
+| 2.4.1 before the discovery fix | 14 | 0 | 9 |
+| 2.4.1 with MCP middleware | 14 | 14 | 9 |
+
+The regression tests in `tests/test_mcp_server.py` check both mount paths,
+the 2025-11-25 handshake and 2026-07-28 discovery, authenticated and anonymous
+metadata, OAuth errors, cross-user denial, widget HTML and native image bytes.
+Use the [offline test settings](restoration-defect-closure.md#regression-evidence)
+in an isolated environment without a live dotenv file, credentials, network
+access or database opt-ins. Run `tests/test_mcp*.py tests/test_library_stats.py`
+first, then the complete `tests/` directory. Mock schema initialization,
+schedulers and workers when exercising the application lifespan.
+
+The focused run passed 98 tests and 50 subtests with six skips. The full
+run passed 1,584 tests and 130 subtests with 572 skips. All skips required
+opt-in database fixtures. Both runs had zero failures. The full suite emitted
+one existing FastAPI `ORJSONResponse` deprecation warning in the recommendations
+route tests.
+
+Before deployment, separately qualify real ChatGPT linking and rendering,
+Open WebUI, the proxy and the issuer's JWKS endpoint. [PyJWT 2.15.1](https://pyjwt.readthedocs.io/en/stable/changelog.html)
+rejects JWKS redirects.
+
+### Error handling
+
+An HTTP exception from a service can carry arbitrary text or structured data.
+The MCP adapter returns known input corrections, fixed lookup guidance or
+the standard HTTP reason phrase. For example, an unsupported recommendation
+view returns the valid choices without repeating the supplied value.
+The internal library statistics route uses the same policy. These tool
+failures return HTTP 200 with `result.isError` set to true. Authentication
+challenges remain separate.
+
+For unexpected failures, look up the incident ID in the backend error log.
+The MCP entry records the tool, status if available, exception class and stack
+locations. The adapter omits raw exception messages, source lines and locals.
+The statistics route and the MCP adapter share the REST incident ID when
+the route has already sanitized an exception. The regression tests inject
+private markers into strings, objects and unexpected exceptions and check
+both the raw response and captured logs.
+
+### Widget request sizes
+
+The [1.29.0 HTTP handler](https://github.com/modelcontextprotocol/python-sdk/blob/v1.29.0/src/mcp/server/streamable_http.py)
+read the body without an equivalent SDK limit. [2.4.1 transport security](https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/transport_security.py)
+rejects requests over 4 MiB before tool dispatch. This applies to inbound
+JSON, including unused metadata. It does not bound outgoing image content.
+The default remains unchanged.
+
+Synthetic UTF-8 JSON-RPC calls on Birch used episode titles, series and episode
+numbers, dates and either a canonical poster URL or expanded catalog metadata.
+Expanded rows included a 980-character summary, cast, genre, director, rating,
+duration and change time. Successful calls returned the requested item count.
+
+| Items | Widget fields only, bytes | Expanded catalog rows, bytes |
+|---:|---:|---:|
+| 50 (default fetch) | 15,194 | 75,144 |
+| 500 | 151,296 | 750,796 |
+| 1,000 | 302,571 | 1,501,571 |
+| 2,000 | — | 3,004,121 |
+| 3,000 | — | 4,506,671 (413) |
+| 10,000 | 3,034,521 | — |
+| 15,000 | 4,557,271 (413) | — |
+
+Buffered and streamed requests succeeded at 4,194,304 bytes and returned
+HTTP 413 at 4,194,305 bytes on both mount paths. There is ample room for
+the default fetch and the 1,000-item examples. There is no fixed safe row
+count. For an oversized request, send only the fields in the render tool's
+input schema or split the selection. Real client and proxy limits may be lower.
+
+### Dependency resolution and test environment
+
+On 2026-12-23, pip 26.3.1 dry runs with `--ignore-installed` on Linux aarch64
+resolved all explicit pins under the conditions below. No package was installed
+into the development environment during these checks.
+
+| Environment | Python | FastAPI | Starlette | Pydantic | Evidence |
+|---|---|---|---|---|---|
+| Birch `plexenv` | 3.13.5 | 0.168.4 | 1.11.2 | 2.14.4 | Offline regressions and `pip check` |
+| `requirements.runtime.txt` | 3.11.2 and 3.13.5 | 0.129.0 | 0.52.1 | 2.12.5 | PyPI wheels, 48 packages |
+| `requirements.txt` | 3.13.5 | 0.135.3 | 1.0.0 | 2.12.5 | PyPI plus PyTorch CPU wheels, 123 packages |
+
+All three use MCP 2.4.1 and PyJWT 2.15.1. Only 3 of 14 runtime pins and
+30 of 122 full manifest pins match Birch. The latter includes 75 different
+versions and 17 packages absent from Birch. PyPI alone cannot supply
+`torch==2.11.0+cpu`. The successful full dry run used
+`--find-links https://download.pytorch.org/whl/cpu/torch/` and allowed source
+metadata for `pip-review==1.3.0`. Birch ran with torch 2.16.0+cpu and
+XGBoost 3.5.0. Both manifest environments still need independent installation
+and runtime validation on their intended targets. The broader dependency
+baseline remains open.
 
 ## Troubleshooting
 
