@@ -198,7 +198,11 @@ the default fetch and the 1,000-item examples. There is no fixed safe row
 count. For an oversized request, send only the fields in the render tool's
 input schema or split the selection. Real client and proxy limits may be lower.
 
-### Dependency resolution and test environment
+### Dependency resolution at the MCP migration commit
+
+These historical measurements describe `3dc7eb1`. See the subsequent
+[Python dependency qualification](python-dependency-qualification.md)
+for the current manifests, runtime checks and deployment gates.
 
 On 2026-12-23, pip 26.3.1 dry runs with `--ignore-installed` on Linux aarch64
 resolved all explicit pins under the conditions below. No package was installed
@@ -210,15 +214,13 @@ into the development environment during these checks.
 | `requirements.runtime.txt` | 3.11.2 and 3.13.5 | 0.129.0 | 0.52.1 | 2.12.5 | PyPI wheels, 48 packages |
 | `requirements.txt` | 3.13.5 | 0.135.3 | 1.0.0 | 2.12.5 | PyPI plus PyTorch CPU wheels, 123 packages |
 
-All three use MCP 2.4.1 and PyJWT 2.15.1. Only 3 of 14 runtime pins and
-30 of 122 full manifest pins match Birch. The latter includes 75 different
+All three used MCP 2.4.1 and PyJWT 2.15.1. Only 3 of 14 runtime pins and
+30 of 122 full manifest pins matched Birch. The latter included 75 different
 versions and 17 packages absent from Birch. PyPI alone cannot supply
 `torch==2.11.0+cpu`. The successful full dry run used
 `--find-links https://download.pytorch.org/whl/cpu/torch/` and allowed source
 metadata for `pip-review==1.3.0`. Birch ran with torch 2.16.0+cpu and
-XGBoost 3.5.0. Both manifest environments still need independent installation
-and runtime validation on their intended targets. The broader dependency
-baseline remains open.
+XGBoost 3.5.0. The MCP commit deferred broader dependency qualification.
 
 ## Troubleshooting
 

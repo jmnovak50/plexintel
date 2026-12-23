@@ -46,6 +46,12 @@ class DigestServiceTests(unittest.TestCase):
         self.assertIn("- One", rendered)
         self.assertIn("- Two", rendered)
 
+    def test_item_card_escapes_subtitle_and_omits_empty_subtitles(self):
+        card = digest_service._render_item_card({"year": 2026, "genres": "Drama & <Comedy>"})
+        self.assertIn(">2026 | Drama &amp; &lt;Comedy&gt;</div>", card)
+        self.assertNotIn("<Comedy>", card)
+        self.assertNotIn("></div>", digest_service._render_item_card({}))
+
     def test_render_item_grid_includes_table_cells_and_posters(self):
         rendered = digest_service._render_item_grid(
             [

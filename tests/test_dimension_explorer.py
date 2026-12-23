@@ -179,7 +179,32 @@ def test_recommendation_view_rechecks_live_playhead_with_saved_scoring_policy(da
         conn.rollback()
 
 
-def test_full_inventory_search_scope_and_no_join_multiplication(database):
+@pytest.fixture
+def published_labels(database):
+    """Pair the synthetic recommendations with the active model and label provenance."""
+    from tests.test_semantic_labeling import context_fixture
+
+    connect, previous = database
+    config, _, _ = context_fixture()
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE embedding_feature_config SET config_id=%s, metadata=%s
+                       WHERE config_id=%s""", (config['config_id'], Json(config), previous['config_id']))
+        cur.execute("""UPDATE embedding_labels SET config_id=%s, feature_space_id=%s,
+                       contract_hash=%s, encoder_digest=%s""",
+                    (config['config_id'], config['feature_space_id'], config['contract_hash'], config['encoder_digest']))
+        cur.execute("""INSERT INTO shap_prediction_context(username,rating_key,config_id,model_version,scored_at)
+                       SELECT username,rating_key,%s,%s,scored_at FROM recommendations""",
+                    (config['config_id'], config['model_sha256']))
+    return connect, config
+
+
+def test_legacy_labels_without_provenance_are_excluded(database):
+    detail = explorer.get_prediction('fixture-a',101,'2026-09-01T00:00:00','legacy')
+    assert not detail['selected']
+    assert explorer.get_register(dict(top_n=0))['overview']['unlabeled'] == 1536
+
+
+def test_full_inventory_search_scope_and_no_join_multiplication(published_labels):
     data = explorer.get_register(dict(top_n=0),limit=100)
     assert data['total'] == data['overview']['inventory_count'] == 1536
     assert data['overview']['unlabeled'] == 1529
@@ -201,20 +226,20 @@ def test_full_inventory_search_scope_and_no_join_multiplication(database):
     assert explorer.get_register(dict(top_n=0),offset=1500)['total']==1536
 
 
-def test_production_selection_attribution_rollups_and_suppression(database):
-    connect, config = database
-    detail = explorer.get_prediction('fixture-a',101,'2026-09-01T00:00:00','legacy')
+def test_production_selection_attribution_rollups_and_suppression(published_labels):
+    connect, config = published_labels
+    detail = explorer.get_prediction('fixture-a',101,'2026-09-01T00:00:00',config['model_sha256'])
     title = [row for row in detail['selected'] if row['group_name']=='title_traits']
     assert [r['display_label'] for r in title]==['Shared wording','Second wording','Third wording']
     assert title[0]['dimensions']==[0,1]
-    assert not [r for r in explorer.get_prediction('fixture-a',103,'2026-09-01T00:00:00','legacy')['selected'] if r['group_name']!='semantic_themes']
+    assert not [r for r in explorer.get_prediction('fixture-a',103,'2026-09-01T00:00:00',config['model_sha256'])['selected'] if r['group_name']!='semantic_themes']
     with connect() as conn, conn.cursor() as cur:
         cur.execute('SELECT predicted_probability,rank FROM recommendations ORDER BY id')
         scores = cur.fetchall()
         cur.execute("SELECT semantic_themes FROM expanded_recs_w_label_v WHERE username='fixture-a' AND rating_key=101")
         assert cur.fetchone()[0]=='spacecraft, Shared wording, Second wording'
     governance.apply_action(config['config_id'],0,'fixture-admin','suppress','fixture reason',0)
-    after = explorer.get_prediction('fixture-a',101,'2026-09-01T00:00:00','legacy')
+    after = explorer.get_prediction('fixture-a',101,'2026-09-01T00:00:00',config['model_sha256'])
     shared = [row for row in after['selected'] if row['group_name']=='title_traits' and row['display_label']=='Shared wording'][0]
     assert shared['dimensions']==[1]
     governance.apply_action(config['config_id'],1,'fixture-admin','suppress','fixture reason',0)
@@ -230,7 +255,7 @@ def test_production_selection_attribution_rollups_and_suppression(database):
     governance.apply_action(config['config_id'],769,'fixture-admin','restore','fixture',1)
     assert not explorer.get_register(dict(top_n=0),dimension=769)['rows'][0]['eligible']
     with pytest.raises(HTTPException) as stale:
-        explorer.get_prediction('fixture-a',101,'2020-01-01T00:00:00','legacy')
+        explorer.get_prediction('fixture-a',101,'2020-01-01T00:00:00',config['model_sha256'])
     assert stale.value.status_code==409
 
 
@@ -272,10 +297,10 @@ def test_new_contexts_do_not_mix_models_legacy_or_stale_predictions(database):
     assert len(one['model_versions'])==2
 
 
-def test_real_save_retains_valid_unresolved_evidence_and_overrides(database):
+def test_real_save_retains_valid_unresolved_evidence_and_overrides(published_labels):
     import batch_label_embeddings as batch
     import pandas as pd
-    connect, config = database
+    connect, config = published_labels
     cid = config['config_id']
     governance.apply_action(cid,0,'fixture-admin','suppress','Fixture override',0)
     governance.apply_action(cid,0,'fixture-admin','pause','Fixture pause during review',1)
@@ -374,10 +399,14 @@ def test_simultaneous_requests_enqueue_once_and_automatic_inflight_is_visible(da
     assert not explorer.get_register(dict(top_n=0),dimension=0)['rows'][0]['in_flight']
 
 
-def test_duplicate_label_rows_do_not_expand_the_dimension_inventory(database):
-    connect,_ = database
+def test_duplicate_label_rows_do_not_expand_the_dimension_inventory(published_labels):
+    connect,_ = published_labels
     with connect() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO embedding_labels(dimension,label,display_label,explainable,needs_review) VALUES (0,'Shared wording','Shared wording',true,false)")
+        cur.execute("""INSERT INTO embedding_labels(dimension,label,display_label,explainable,needs_review,
+                       config_id,feature_space_id,contract_hash,encoder_digest)
+                       SELECT dimension,label,display_label,explainable,needs_review,
+                              config_id,feature_space_id,contract_hash,encoder_digest
+                       FROM embedding_labels WHERE dimension=0""")
     data = explorer.get_register(dict(top_n=0),search='Shared wording')
     assert data['total']==2 and data['overview']['inventory_count']==1536
     assert data['rows'][0]['observed_count']==4 and data['rows'][0]['label_row_count']==2

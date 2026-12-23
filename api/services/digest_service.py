@@ -690,6 +690,10 @@ def _render_item_card(item: dict[str, Any]) -> str:
     score_pct = float(item.get("predicted_probability") or 0) * 100
     title = escape(item.get("title") or "Untitled")
     subtitle = _build_item_subtitle(item)
+    subtitle_html = (
+        f'<div style="margin-top:6px;font-size:12px;line-height:1.45;color:#64748b;">{escape(subtitle)}</div>'
+        if subtitle else ""
+    )
     explanation_html = ""
     for label, text in _digest_explanation_parts(item):
         color = "#065f46" if label == "Taste Match" else "#1e40af"
@@ -724,7 +728,7 @@ def _render_item_card(item: dict[str, Any]) -> str:
         "<tr><td style=\"padding:12px;vertical-align:top;\">"
         f"<div style=\"font-size:15px;font-weight:700;line-height:1.35;color:#0f172a;\">{title}</div>"
         f"<div style=\"margin-top:6px;font-size:13px;color:#475569;\">Match score: {score_pct:.1f}%</div>"
-        f"{f'<div style=\"margin-top:6px;font-size:12px;line-height:1.45;color:#64748b;\">{escape(subtitle)}</div>' if subtitle else ''}"
+        f"{subtitle_html}"
         f"{explanation_html}"
         "</td></tr>"
         "</table>"
