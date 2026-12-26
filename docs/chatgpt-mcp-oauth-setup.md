@@ -48,7 +48,7 @@ The last two items must be verified against the Authentik version in production.
 3. Select **Mixed Authentication** and the client-identification method configured in Authentik.
 4. Copy ChatGPT's displayed callback URL into Authentik's redirect-URI allowlist.
 5. Invoke a protected tool, complete Authentik login/consent when prompted, then refresh the app's tools.
-6. Confirm all 14 tools appear as read-only and request `plexintel.read`.
+6. Confirm all advertised tools appear as read-only and request `plexintel.read`. The [watch statistics build](tracearr-watch-statistics.md) adds a fifteenth tool. Personal statistics require separately reviewed account mappings.
 
 PlexIntel intentionally permits unauthenticated MCP `initialize`, the required initialized notification, and `tools/list`. These responses contain only server capabilities, instructions, and tool names, descriptions, schemas, annotations, and OAuth metadata—never PlexIntel user or library data. Every listed data tool advertises OAuth with `plexintel.read`, and authentication is enforced before its handler can access PlexIntel services or the database.
 

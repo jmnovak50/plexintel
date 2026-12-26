@@ -16,7 +16,7 @@ from datetime import datetime
 from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -55,6 +55,7 @@ from api.services.agent_tool_service import (
 from api.services.app_settings import get_setting_value
 from api.services.agent_auth import AgentPrincipal, require_agent_principal
 from api.services.library_stats_service import LibraryStatsMediaType, LibraryStatsResponse
+from api.services import watch_analytics as analytics
 from api.services.mcp_auth import (
     MCPAuthContext,
     MCPOAuthSettings,
@@ -125,55 +126,18 @@ Pass the explicit resolved username in get_watch_history's user argument, even f
 the authenticated user when known. Filter dates/times and present only that user's records.
 Omitting user is a compatibility fallback for the authenticated user, NEVER all users.
 
-SERVER-WIDE / MULTI-USER HISTORY
-Treat "all watch history", "everyone's watch history", "all users", "server-wide history",
-"what has everyone watched?", "what was watched this week?", "who watched <title>?",
-"has anyone watched <title>?", "most watched movie/show", "what are people watching?",
-"who has been active?", "most popular by viewing", and "most watched over the last N days"
-as server-wide requests.
-1. Call list_users without username/friendly_name filters and retrieve every page.
-2. For EVERY returned user, call get_watch_history with that explicit username and
-   the same since/until bounds. Time filtering happens in SQL before pagination.
-3. Merge the returned histories, retrieving all pages for the requested period.
-4. Verify the requested date/time window after merging.
-5. Apply title/rating_key filters, aggregation, counting, ranking, and grouping to the
-   merged dataset. For show-level results, group episodes by show_title.
-6. Distinguish playback events (watch_id records) from unique viewers (distinct usernames).
-7. Never treat the authenticated user's history as server-wide history.
-
-CRITICAL SCOPE VALIDATION
-Inspect usernames in each response and the merged data. A user-scoped response proves
-only that user's activity. One username does not mean other users had no activity.
-A server-wide answer is incomplete if only one user's history was inspected when
-list_users returned multiple users. Never say "nobody watched it", "only this user
-watched", or "no other users were active" unless all users were queried and the
-returned history covers the requested period. Failed/access-denied queries are not
-empty histories: report incomplete coverage. Respect existing access controls.
-Responses are compact by default (50 events; maximum 200 per page). Keep
-include_metadata=false for history and global queries; full metadata is opt-in only.
-Use since (inclusive) and until (exclusive) for SQL time filtering. Offset-free timestamps
-mean UTC. Keep the same bounds and filters on every page and for every user.
-Use next_offset to retrieve remaining pages; never present a truncated sample as
-complete history or a definitive ranking. State any unresolved coverage limitation.
-
-TITLE VIEWER LOOKUPS
-"Who watched Spa Weekend?", "Has anyone watched Lanterns?", and "Who watched this even
-partially?" require the server-wide workflow. Search merged histories by title or
-rating_key (and show_title for series). Group repeated playback events by username
-when answering who watched it, unless individual sessions are useful.
-
-ENGAGED VS PARTIAL
-Keep engaged_only=false unless explicitly asked for completed/engaged viewing.
-Retain partial plays and report them when relevant; distinguish engaged, completed,
-and partial/abandoned playback. engaged=true means >=50%, not a completed watch.
-For completed-only requests, also inspect percent_complete.
-
-POPULARITY TERMINOLOGY
-"highest rated" means rating metadata; "most watched" means watch-history playback
-activity; "most viewers" counts distinct usernames; "most plays" counts playback
-records. "popular" in a viewing context uses watch history. If ambiguous and the
-distinction matters, explain the available measures. Never call an item "most popular"
-solely because it has the highest rating.
+WATCH STATISTICS
+Use get_watch_statistics once for viewing totals, trends, popular titles, activity,
+viewer breakdowns, engagement, and comparisons. Never enumerate users or combine
+get_watch_history pages for analytics. Default to self. For an explicitly server-wide
+question use scope=server. For another viewer use scope=user with a reviewed label.
+Both require an administrator. Include all requested breakdowns in the same call.
+For most watched content sort item or series by playback_count descending.
+Use active_users for distinct viewers. Ratings are a different measure.
+Report the returned boundaries, population and coverage. Permission failures, missing
+mappings and unavailable data are not zero activity. Do not fall back to legacy history.
+Use get_watch_history for individual legacy events only. Keep engaged_only=false for
+partial viewing. The legacy 50% rule and the source watched flag do not prove completion.
 """.strip()
 
 RECENT_ADDITIONS_UI_INSTRUCTIONS = (
@@ -417,6 +381,8 @@ class PlexIntelMCPServer(MCPServer):
         auth = get_current_mcp_auth_context()
         if auth is None or (auth.auth_method == "jwt" and not auth.plex_username):
             return _mcp_auth_required_result()
+        if name == "get_watch_statistics" and set(arguments or {}) - analytics.Query.model_fields.keys():
+            raise ToolError("Unsupported watch statistics parameter.")
         try:
             return await super().call_tool(name, arguments, context)
         except UnexpectedToolError as exc:
@@ -1070,27 +1036,6 @@ def build_recent_library_additions_native_result(
     return result
 
 
-def _extract_caller(scope: Scope, headers: Headers) -> str:
-    forwarded_for = headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",", 1)[0].strip()
-    origin = headers.get("origin")
-    if origin:
-        return origin
-    client = scope.get("client")
-    if client and client[0]:
-        return str(client[0])
-    return "unknown"
-
-
-def _format_auth_caller(context: MCPAuthContext | None, fallback: str) -> str:
-    if context and context.email:
-        return context.email
-    if context and context.plex_username:
-        return context.plex_username
-    return fallback
-
-
 class MCPAccessControlApp:
     def __init__(self, runtime: "MCPServerRuntime"):
         self.runtime = runtime
@@ -1107,7 +1052,6 @@ class MCPAccessControlApp:
         start = time.perf_counter()
         status_code = 500
         headers = Headers(scope=scope)
-        caller = _extract_caller(scope, headers)
         rpc_method = scope.get("method", "UNKNOWN")
 
         settings = get_mcp_runtime_settings()
@@ -1116,9 +1060,8 @@ class MCPAccessControlApp:
         if auth_result.response is not None:
             status_code = auth_result.response.status_code
             logger.info(
-                "MCP request blocked method=%s caller=%s status=%s duration_ms=%.2f",
+                "MCP request blocked method=%s status=%s duration_ms=%.2f",
                 rpc_method,
-                caller,
                 status_code,
                 (time.perf_counter() - start) * 1000,
             )
@@ -1140,9 +1083,9 @@ class MCPAccessControlApp:
             mcp_runtime_settings_context.reset(settings_token)
             mcp_auth_context.reset(auth_token)
             logger.info(
-                "MCP request method=%s caller=%s status=%s duration_ms=%.2f",
+                "MCP request method=%s auth=%s status=%s duration_ms=%.2f",
                 rpc_method,
-                _format_auth_caller(auth_result.context, caller),
+                auth_result.context.auth_method if auth_result.context else "anonymous",
                 status_code,
                 (time.perf_counter() - start) * 1000,
             )
@@ -1390,8 +1333,7 @@ def _build_mcp_server() -> MCPServer:
         name="list_users",
         description=(
             "List PlexIntel users by username or friendly name to resolve named users. "
-            "For server-wide watch history, omit name filters, retrieve every page using "
-            "next_offset, then call get_watch_history for EVERY returned username."
+            "Use get_watch_statistics directly for analytics. Never enumerate viewers for totals."
         ),
         structured_output=True,
     )
@@ -1629,6 +1571,41 @@ def _build_mcp_server() -> MCPServer:
         return build_recent_additions_render_result(items, days=days, presentation=presentation)
 
     @tool(
+        name="get_watch_statistics",
+        description=(
+            "Retrieve watch statistics in one call for movies and TV episodes. Default self. "
+            "Server or reviewed user scopes require an OAuth administrator. Request last hours "
+            "or days, exact start/end (exclusive) with offsets, or a local calendar period. "
+            "Use breakdowns for users, time, clients or popular items. Sort rankings by a selected "
+            "metric descending, e.g. item by playback_count. The default history range limit is "
+            "31 days. Report source coverage. Do not enumerate histories on failure."
+        ),
+        structured_output=True,
+    )
+    async def mcp_get_watch_statistics(
+        period: analytics.Period,
+        scope: analytics.Scope = "self",
+        user: Annotated[str | None, Field(description="Reviewed label for scope=user only")] = None,
+        timezone: str = "UTC",
+        filters: analytics.Filters | None = None,
+        metrics: list[analytics.Metric] | None = None,
+        breakdowns: list[analytics.Breakdown] | None = None,
+        compare: Literal["previous_period"] | None = None,
+    ) -> analytics.WatchStatistics:
+        try:
+            query = analytics.Query(
+                period=period, scope=scope, user=user, timezone=timezone, compare=compare,
+                filters=filters or analytics.Filters(), breakdowns=breakdowns or [],
+                metrics=list(analytics.DEFAULT_METRICS) if metrics is None else metrics,
+            )
+            return await analytics.statistics(get_current_mcp_auth_context(), query)
+        except analytics.AnalyticsError as exc:
+            logger.warning("Watch statistics failed code=%s", exc.args[0])
+            raise ToolError(f"Watch statistics unavailable ({exc.args[0]}). No totals returned.") from None
+        except ValueError:
+            raise ToolError("Invalid watch statistics request. Check scope, metrics and period.") from None
+
+    @tool(
         name="get_watch_history",
         description=(
             "Return compact Plex playback events for ONE user by default (50 per page; max 200). "
@@ -1642,14 +1619,8 @@ def _build_mcp_server() -> MCPServer:
             "Determine scope first and "
             "prefer an explicit resolved username, including for first-person history. "
             "Omitting user scopes only to the authenticated user, NEVER all users. "
-            "For server-wide history, title viewer lookups, active users, or viewing popularity: "
-            "call list_users and this tool for EVERY username, retrieve pages via next_offset, "
-            "use the same SQL time bounds for every user, merge, then verify the window and "
-            "apply title/rating_key filters and aggregation. Validate "
-            "returned usernames and coverage before making claims about other users or nobody "
-            "watching. Keep engaged_only=false to include partial plays unless explicitly asked "
-            "for engaged/completed viewing. Engaged means >=50%, not completed. Group title "
-            "viewers by username; distinguish playback counts, unique viewers, and ratings."
+            "Use get_watch_statistics for analytics, rankings and viewer totals. "
+            "Legacy engaged means >=50% and does not establish completion."
         ),
         structured_output=True,
     )
@@ -1658,7 +1629,7 @@ def _build_mcp_server() -> MCPServer:
             Optional[str],
             Field(description=(
                 "Explicit resolved Plex username. Omitted means the authenticated user only, "
-                "never server-wide. Call separately for every list_users username for all users."
+                "never server-wide. Use get_watch_statistics for analytical requests."
             )),
         ] = None,
         limit: Annotated[int, Field(ge=1, le=WATCH_HISTORY_MAX_LIMIT)] = WATCH_HISTORY_DEFAULT_LIMIT,
