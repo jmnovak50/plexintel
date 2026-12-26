@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:mcp-apps": "node scripts/build-mcp-apps.mjs",
+    "check:mcp-apps": "tsc --noEmit --strict --skipLibCheck --moduleResolution bundler --module ESNext --target ES2020 mcp-apps/*.ts && node scripts/build-mcp-apps.mjs --check",
+    "test:mcp-apps": "node tests/mcpApps.test.mjs"
   },
   "dependencies": {
     "framer-motion": "^12.15.0",
@@ -18,19 +21,25 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/core": "2.6.0",
+    "@modelcontextprotocol/ext-apps": "2.2.0",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@types/react-router-dom": "^5.3.3",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.21",
+    "esbuild": "0.25.3",
     "eslint": "^9.22.0",
     "eslint-plugin-react-hooks": "^5.2.0",
     "eslint-plugin-react-refresh": "^0.4.19",
     "globals": "^16.0.0",
+    "playwright": "1.59.1",
     "postcss": "^8.5.3",
     "tailwindcss": "^3.4.1",
     "typescript": "~5.7.2",
     "typescript-eslint": "^8.26.1",
-    "vite": "^6.3.1"
+    "vite": "^6.3.1",
+    "zod": "4.6.7"
   }
 }

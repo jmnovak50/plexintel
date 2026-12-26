@@ -175,11 +175,12 @@ solely because it has the highest rating.
 """.strip()
 
 RECENT_ADDITIONS_UI_INSTRUCTIONS = (
-    "For a recent-additions poster feed in clients that render native MCP images, call "
-    "get_recent_library_additions_native directly. For an explicit visual table or responsive "
-    "card UI, first call get_recent_library_additions, then pass its resulting or filtered items "
-    "and days to render_recent_library_additions. Do not use Markdown poster tools when native "
-    "MCP image content is requested."
+    "Choose one presentation for recent additions. For a poster table or cards in an MCP Apps "
+    "host, call get_recent_library_additions, then pass the final items and days to "
+    "render_recent_library_additions once. The widget includes the posters. Do not also call "
+    "poster tools or repeat the table or images in the reply. For a native MCP image feed, "
+    "call get_recent_library_additions_native directly. Use Markdown galleries only for a "
+    "separate Markdown request."
 )
 
 
@@ -1507,7 +1508,7 @@ def _build_mcp_server() -> MCPServer:
         description=(
             "Return a completed plain text Markdown poster gallery for multiple PlexIntel library items. "
             "Pass either rating_keys or items containing rating_key and optional title. Use this "
-            "for recent additions or any response with several posters. The final assistant "
+            "for Markdown galleries, never alongside a rendered poster table. The final assistant "
             "response must paste the returned tool text exactly."
         ),
     )
@@ -1559,8 +1560,8 @@ def _build_mcp_server() -> MCPServer:
             "Return recently added PlexIntel library items across the whole library. "
             "Use this for questions like 'what was added in the last 7 days?' "
             "or 'show me recent movies or TV shows'. This does not require a user. "
-            "Results include rating_key values; call get_poster_image with a rating_key "
-            "when the user asks to see a poster."
+            "For a poster table or cards, pass the final items and days to "
+            "render_recent_library_additions. Use get_poster_image for a single Markdown poster."
         ),
         structured_output=True,
     )
@@ -1577,8 +1578,8 @@ def _build_mcp_server() -> MCPServer:
             "Fetch recent PlexIntel library additions and return a ChatGPT-friendly native MCP "
             "poster feed in one call. Each found poster is returned as ImageContent immediately "
             "after its concise title, media, episode, and added-date label; missing posters remain "
-            "as text-only entries. Use this instead of Markdown poster tools when the client "
-            "supports native MCP images. Set dedupe_posters=true to emit one image for episodes "
+            "as text-only entries. Use for native images only, never alongside a rendered "
+            "poster table. Set dedupe_posters=true to emit one image for episodes "
             "from the same show and season."
         ),
     )
@@ -1600,10 +1601,9 @@ def _build_mcp_server() -> MCPServer:
         description=(
             "Render finalized recent PlexIntel library additions as a visual poster table or "
             "responsive card list. Always call get_recent_library_additions first, review or "
-            "filter its records, then pass those items and its days value to this tool. Use this "
-            "when the user asks for recent additions with posters, a visual table, cards, or a "
-            "gallery. For an individual-poster request, continue using the existing native poster "
-            "tools when native MCP image content is appropriate."
+            "filter its records, then pass those items and its days value to this tool once. "
+            "Use for a table with posters beside titles or for cards. The widget displays all "
+            "rows and posters. Do not repeat them in text or call native or Markdown poster tools."
         ),
         meta={
             "ui": {"resourceUri": RECENT_ADDITIONS_WIDGET_URI},
@@ -1695,6 +1695,10 @@ def _build_mcp_server() -> MCPServer:
                 },
             },
             "openai/widgetPrefersBorder": True,
+            "openai/widgetDescription": (
+                "Shows the selected library additions with posters beside titles, media type, "
+                "year and date added. No additional poster gallery or table is needed."
+            ),
             "openai/widgetCSP": {
                 "resource_domains": [RECENT_ADDITIONS_POSTER_ORIGIN],
             },

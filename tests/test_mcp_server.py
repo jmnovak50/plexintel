@@ -1407,6 +1407,8 @@ class MCPServerTests(unittest.TestCase):
             self.assertEqual(widget["_meta"]["ui"]["csp"]["resourceDomains"], [mcp_server.RECENT_ADDITIONS_POSTER_ORIGIN])
             content = anyio.run(self._raw_rpc, "resources/read", {"uri": uri}).json()["result"]["contents"][0]
             self.assertEqual(content["mimeType"], widget["mimeType"])
+            self.assertEqual(content["_meta"], widget["_meta"])
+            self.assertIn("openai/widgetDescription", content["_meta"])
             self.assertEqual(content["text"], mcp_server._read_recent_additions_widget())
             result = anyio.run(self._raw_rpc, "tools/call", {
                 "name": "render_recent_library_additions", "arguments": {"items": [], "days": 7}

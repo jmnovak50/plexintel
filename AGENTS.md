@@ -9,6 +9,7 @@
 
 ## Production
 
+- Always publish to GitHub before deploying to Acorn. Verify the approved release commit is on GitHub's `main` branch using a fresh remote check, then deploy only the approved files from that exact commit. If publication or verification fails, stop before changing Acorn. GitHub publication and production deployment each require authorization.
 - Acorn is the production application and predictive processing host. It is a Debian 13 x86-64 TrueNAS system container on Habanero at `192.168.1.199`. Work from `/opt/plexintel` for production operations. Habanero's persistent application storage at `/mnt/p2/ops/plexintel/prod` is bind-mounted at `/opt/plexintel` in Acorn.
 - Production PostgreSQL remains on Birch. Production Ollama and embedding inference run on Habanero.
 - Retain the former Birch application deployment for rollback only. Keep it inactive during normal production operations. Acorn is the sole production predictive runtime and scheduler owner. Preserve its current schedule during routine deployments.

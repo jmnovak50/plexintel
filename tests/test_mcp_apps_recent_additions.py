@@ -60,8 +60,13 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
         contents = anyio.run(server.read_resource, mcp_server.RECENT_ADDITIONS_WIDGET_URI)
         content = list(contents)[0]
         self.assertEqual(content.mime_type, "text/html;profile=mcp-app")
-        self.assertIn("ui/notifications/tool-result", content.content)
-        self.assertIn("window.openai?.toolOutput", content.content)
+        self.assertEqual(content.meta, resource.meta)
+        self.assertIn("posters beside titles", content.meta["openai/widgetDescription"])
+        self.assertEqual(content.content.count("<script>"), 1)
+        self.assertNotIn("<script src=", content.content)
+        for method in ("ui/initialize", "ui/notifications/initialized", "ui/notifications/tool-result",
+                       "openai:set_globals", "toolOutput"):
+            self.assertIn(method, content.content)
 
     def test_render_tool_registration_schema_metadata_and_annotations(self):
         tools, _, _ = anyio.run(self._discover)
@@ -165,15 +170,22 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
         self.assertEqual(episode_payload["season_number"], 3)
         self.assertEqual(episode_payload["episode_number"], 2)
 
-    def test_widget_preserves_titles_and_formats_episodes_safely(self):
-        html = mcp_server._read_recent_additions_widget()
-        self.assertIn('appendText(titleWrap, item.title, "title")', html)
-        self.assertIn('`S${String(season).padStart(2, "0")}`', html)
-        self.assertIn('`E${String(episode).padStart(2, "0")}`', html)
-        self.assertIn("posterPlaceholder(frame, title)", html)
-        self.assertIn('image.loading = "lazy"', html)
-        self.assertIn("image.alt = `Poster for ${title}`", html)
-        self.assertNotIn("titleWrap.innerHTML", html)
+    def test_only_render_tool_selects_widget_and_native_feed_stays_separate(self):
+        tools, _, _ = anyio.run(self._discover)
+        widgets = [tool.name for tool in tools if (tool.meta or {}).get("ui", {}).get("resourceUri")
+                   or (tool.meta or {}).get("openai/outputTemplate")]
+        self.assertEqual(widgets, ["render_recent_library_additions"])
+        self.assertIn("get_recent_library_additions_native", {tool.name for tool in tools})
+        self.assertIn("Do not repeat", next(t.description for t in tools if t.name == widgets[0]))
+
+    def test_render_tool_returns_only_summary_and_structured_posters(self):
+        with patch.object(mcp_server, "build_public_poster_url",
+                          return_value=f"{CANONICAL_BASE_URL}/api/posters/42?w=180"):
+            result = mcp_server.build_recent_additions_render_result([_item(42)])
+        self.assertEqual([block.type for block in result.content], ["text"])
+        self.assertEqual(result.content[0].text, "Displaying 1 PlexIntel library additions.")
+        self.assertEqual(result.structured_content["items"][0]["poster_url"],
+                         f"{CANONICAL_BASE_URL}/api/posters/42?w=180")
 
     def test_empty_result_has_structured_output_and_widget_empty_state(self):
         result = mcp_server.build_recent_additions_render_result([], days=7)
