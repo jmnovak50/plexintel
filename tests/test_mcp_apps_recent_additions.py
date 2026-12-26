@@ -212,9 +212,9 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
         tools, _, _ = anyio.run(self._discover)
         widgets = [tool.name for tool in tools if (tool.meta or {}).get("ui", {}).get("resourceUri")
                    or (tool.meta or {}).get("openai/outputTemplate")]
-        self.assertEqual(widgets, ["render_recent_library_additions"])
+        self.assertEqual([w for w in widgets if "recent" in w], ["render_recent_library_additions"])
         self.assertIn("get_recent_library_additions_native", {tool.name for tool in tools})
-        self.assertIn("Do not repeat", next(t.description for t in tools if t.name == widgets[0]))
+        self.assertIn("Do not repeat", next(t.description for t in tools if t.name == "render_recent_library_additions"))
 
     def test_render_tool_returns_only_summary_and_structured_posters(self):
         with patch.object(mcp_server, "build_public_poster_url",

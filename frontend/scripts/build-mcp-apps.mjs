@@ -6,6 +6,7 @@ const root = new URL('../', import.meta.url)
 const read = path => readFile(new URL(path, root), 'utf8')
 const apps = [
   ['recent_library_additions', 'PlexIntel recent library additions'],
+  ['watch_statistics', 'PlexIntel watch statistics'],
 ]
 
 async function bundle(name, title) {

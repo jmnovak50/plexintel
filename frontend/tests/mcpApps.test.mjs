@@ -433,3 +433,123 @@ test('teardown cancels a pending SDK size notification even after the frame call
   })
   assert.equal(await page.evaluate(() => messages.some(m => m.method === 'ui/notifications/size-changed')), false)
 })
+
+// Synthetic figures intentionally do not add up. The UI must display the supplied totals.
+const metrics = ['playback_count', 'watch_time_ms', 'average_engagement']
+function measures(n) {
+  return { values: { playback_count: n, watch_time_ms: 38765500, average_engagement: 0.731 },
+    plays: n, eligible_runtimes: n, missing_item_ids: 0, missing_series_ids: 0 }
+}
+function groups(dimension, pairs) {
+  return { group_count: pairs.length, truncated: false,
+    rows: pairs.map(([label, n]) => ({ ...measures(n), dimensions: { [dimension]: label } })) }
+}
+const period = {
+  start: '2026-01-02T12:00:00.000Z', end_exclusive: '2026-01-05T12:00:00.000Z', totals: measures(42),
+  open_plays: 0, page_traversal_complete: true,
+  breakdowns: { days: groups('day', [['2026-01-02', 8], ['2026-01-03', 17], ['2026-01-05', 12]]),
+    platforms: groups('platform', [['Web', 12], ['TV', 4], ['iOS', 6]]) },
+}
+const dashboard = {
+  version: 'watch-dashboard/1',
+  query: { metrics, breakdowns: [{ id: 'days', dimensions: ['day'] },
+    { id: 'platforms', dimensions: ['platform'], sort: { metric: 'playback_count', direction: 'desc' } }] },
+  presentation: { sections: [{ type: 'kpi', metrics }, { type: 'time_series', metric: metrics[0], breakdown: 'days' },
+    { type: 'ranked', metric: metrics[0], breakdown: 'platforms' },
+    { type: 'bar', metric: metrics[0], breakdown: 'platforms', orientation: 'vertical' },
+    { type: 'distribution', metric: metrics[0], breakdown: 'platforms' },
+    { type: 'table', metrics, breakdown: 'days' }] },
+  report: { source: 'Tracearr public v2 history', version: 'watch-statistics/1', scope: 'server',
+    filters: { media_types: ['movie','episode'] }, observed_at: period.end_exclusive, timezone: 'UTC',
+    definitions: { playback_count: 'Qualifying chains', watch_time_ms: 'Recorded duration', average_engagement: 'Eligible mean' },
+    current: period, previous: { ...period, start: '2025-12-30T12:00:00.000Z', end_exclusive: period.start, totals: {
+      ...measures(56), values: { playback_count: 56, watch_time_ms: 51687334, average_engagement: null } } },
+    changes: { playback_count: { difference: -14, percent: -25 }, watch_time_ms: { difference: -12921834, percent: -25 },
+      average_engagement: { difference: null, percent: null } }, coverage: ['No snapshot guarantee'] },
+}
+
+async function evidence(app, label) {
+  if (!process.env.MCP_EVIDENCE) return
+  await app.page.locator('iframe').screenshot({ path: process.env.MCP_EVIDENCE + '/' + label + '.png' })
+}
+
+test('dashboard uses server measures, comparison units, gaps, layouts and zero external resources', async t => {
+  const app = await widget(t, { resource: 'watch_statistics', official: true, payload: dashboard })
+  const { frame, wait, requests } = app
+  await wait('42 plays')
+  assert.deepEqual(await frame.locator('.total').allTextContents(), ['42', '10:46:05.500', '73.1%'])
+  assert.match(await frame.locator('.change').first().innerText(), /-25%/)
+  assert.match(await frame.locator('.change').nth(1).innerText(), /−03:35:21.834/)
+  assert.match(await frame.locator('.change').last().innerText(), /Unavailable/)
+  assert.equal(await frame.locator('svg circle').count(), 3)
+  assert.equal((await frame.locator('svg path').getAttribute('d')).split('M').length, 3)
+  assert.equal(await frame.locator('ol.bars li').count(), 3)
+  assert.equal(await frame.locator('.vertical .fill').count(), 3)
+  await frame.locator('svg circle').first().focus()
+  assert.match(await frame.locator('.reading').innerText(), /2026-01-02 · 8/)
+  await frame.locator('summary').last().click()
+  assert.match(await frame.locator('#content').innerText(), /No snapshot guarantee/)
+  for (const width of [950,660,375,320]) {
+    await resize(app, width)
+    await frame.evaluate(() => scrollTo(0, 0))
+    if ([950,375].includes(width)) await evidence(app, 'watch-' + width)
+  }
+  assert.deepEqual(requests, [])
+})
+
+test('private dashboard clears invalid, failed, cancelled and stale deliveries', async t => {
+  const { frame, send, deliver, globals, ready, wait } = await widget(t, { resource: 'watch_statistics', legacy: dashboard })
+  await wait('42 plays')
+  await globals(null)
+  await wait('Waiting for updated')
+  assert.equal(await frame.locator('#content > *').count(), 0)
+  await ready()
+  await deliver(dashboard)
+  await wait('42 plays')
+  await send({ method: 'ui/notifications/tool-input', params: { arguments: {} } })
+  await wait('Waiting for updated')
+  await deliver({ ...dashboard, presentation: { sections: [{ type: 'table', metrics: ['unique_items'] }] } })
+  await wait('usable results')
+  await deliver(dashboard)
+  await wait('42 plays')
+  await send({ method: 'ui/notifications/tool-result', params: { isError: true, content: [], structuredContent: dashboard } })
+  await wait('usable results')
+  await globals(dashboard)
+  assert.equal(await frame.locator('#content > *').count(), 0)
+  await deliver(dashboard)
+  await wait('42 plays')
+  await send({ method: 'ui/notifications/tool-cancelled', params: {} })
+  await wait('cancelled')
+  await deliver(dashboard)
+  await frame.waitForTimeout(50)
+  assert.equal(await frame.locator('#content > *').count(), 0)
+})
+
+test('ranked movie and series subsets preserve reported order and truncation warnings', async t => {
+  const payload = structuredClone(dashboard)
+  const group = groups('item', [['Episode A', 15], ['Movie B', 11], ['Movie C', 8]])
+  group.rows.forEach((row,i) => { row.dimensions.media_type = i ? 'movie' : 'episode' })
+  group.group_count = 101
+  group.truncated = true
+  const shows = groups('series', [['Not applicable', 19], ['Series A', 15]])
+  shows.rows.forEach((row,i) => { row.dimensions.media_type = i ? 'episode' : 'movie' })
+  payload.report.current.breakdowns = { films:group, shows }
+  const sort = { metric:'playback_count', direction:'desc' }
+  payload.query.breakdowns = [
+    { id:'films', dimensions:['media_type','item'], sort },
+    { id:'shows', dimensions:['media_type','series'], sort },
+  ]
+  payload.presentation.source_position = 'footer'
+  payload.presentation.expand_definitions = true
+  payload.presentation.expand_coverage = true
+  payload.presentation.sections = [
+    { type:'ranked', metric:'playback_count', breakdown:'films', category:'movies' },
+    { type:'ranked', metric:'playback_count', breakdown:'shows', category:'series' },
+  ]
+  const { wait, frame } = await widget(t, { resource:'watch_statistics', legacy:payload })
+  await wait('42 plays')
+  assert.deepEqual(await frame.locator('li .category').allTextContents(), ['Movie B','Movie C','Series A'])
+  assert.match(await frame.locator('section').first().innerText(), /Partial source/)
+  assert.equal(await frame.locator('#content > details[open]').count(), 2)
+  assert.equal(await frame.locator('#content > .source:last-child').count(), 1)
+})

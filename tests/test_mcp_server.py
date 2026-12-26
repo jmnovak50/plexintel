@@ -200,6 +200,7 @@ class MCPServerTests(unittest.TestCase):
             "get_recent_library_additions_native": {},
             "render_recent_library_additions": {"items": []},
             "get_watch_history": {},
+            "show_watch_statistics": {"query": {"period": {"last": 72, "unit": "hours"}}},
             "get_watch_statistics": {"period": {"last": 72, "unit": "hours"}},
             "get_library_stats": {},
         }
@@ -483,6 +484,7 @@ class MCPServerTests(unittest.TestCase):
                 "render_recent_library_additions",
                 "get_watch_history",
                 "get_watch_statistics",
+                "show_watch_statistics",
             },
         )
         for tool in results["tools"].tools:
@@ -879,7 +881,7 @@ class MCPServerTests(unittest.TestCase):
                             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
                         )
                         self.assertEqual(response.status_code, 200)
-                        self.assertEqual(len(response.json()["result"]["tools"]), 15)
+                        self.assertEqual(len(response.json()["result"]["tools"]), 16)
                     self.assertIsNone(main.mcp_runtime._app)
 
         with ExitStack() as stack:
@@ -1133,6 +1135,7 @@ class MCPServerTests(unittest.TestCase):
             "render_recent_library_additions",
             "get_watch_history",
             "get_watch_statistics",
+            "show_watch_statistics",
         }
         self.assertEqual({tool.name for tool in tools_result.tools}, expected_tools)
 
@@ -1171,6 +1174,7 @@ class MCPServerTests(unittest.TestCase):
                 "render_recent_library_additions",
                 "get_watch_history",
                 "get_watch_statistics",
+                "show_watch_statistics",
             },
         )
         for tool in tools:
@@ -1198,6 +1202,7 @@ class MCPServerTests(unittest.TestCase):
             "render_recent_library_additions": mcp_server.RecentAdditionsRenderResponse,
             "get_watch_history": WatchHistoryResponse,
             "get_watch_statistics": mcp_server.analytics.WatchStatistics,
+            "show_watch_statistics": mcp_server.dashboard.DashboardResult,
         }
         self.assertEqual({t["name"] for t in tools if "outputSchema" in t}, set(expected_outputs))
         for name, model in expected_outputs.items():
@@ -1260,7 +1265,7 @@ class MCPServerTests(unittest.TestCase):
         result = response.json()["result"]
         self.assertEqual(result["resultType"], "complete")
         self.assertIn("io.modelcontextprotocol/serverInfo", result["_meta"])
-        self.assertEqual(len(result["tools"]), 15)
+        self.assertEqual(len(result["tools"]), 16)
         for tool in result["tools"]:
             self.assertEqual(tool["securitySchemes"], [{"type": "oauth2", "scopes": ["scope.a", "scope.b"]}])
 
@@ -1494,7 +1499,7 @@ class MCPServerTests(unittest.TestCase):
                 lambda: self._exercise_unauthenticated_protocol(call_tools=True)
             )
 
-        self.assertEqual(len(call_results), 15)
+        self.assertEqual(len(call_results), 16)
         for tool_name, result in call_results.items():
             self.assertTrue(result.is_error, tool_name)
             self.assertEqual(result.content[0].text, "Authentication required.", tool_name)

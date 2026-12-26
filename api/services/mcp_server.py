@@ -67,6 +67,7 @@ from api.services.mcp_auth import (
     validate_bearer_token,
 )
 from api.services.mcp_presentation import RecentPresentation
+from api.services import mcp_dashboard as dashboard
 from api.services.poster_service import (
     build_public_poster_url,
     fetch_poster_image_for_rating_key,
@@ -105,6 +106,38 @@ POSTER_RESPONSE_INSTRUCTIONS = (
     "expand the tool result. Never use the local MCP URL as an image src."
 )
 
+WATCH_URI = "ui://plexintel/watch-statistics-v1.html"
+PRIVATE_TOOLS = {
+    "show_watch_statistics": {"query", "presentation"},
+}
+
+VISUAL_INSTRUCTIONS = """
+For an interactive watch dashboard, viewing summary, comparison, chart or ranking use
+show_watch_statistics ONCE instead of get_watch_statistics. Use get_watch_statistics for
+data-only requests. Apply the same scope rules to both. Never promote self to server on denial.
+For visual follow-ups use the last structured query and presentation as arguments, editing
+only explicitly changed options. Keep scope, user, period, timezone, filters, metrics, ranking,
+breakdown IDs, limits and column order. Change platform to device in the breakdown dimensions
+while keeping its ID. For comparisons set query.compare=previous_period and enable comparison
+on the totals. Issue a fresh authorized query each turn. Relative windows move and data can change.
+Never submit result rows, scores or handles. Do not repeat a widget, table or gallery. If no
+widget is supported, use the returned structured data including source, intervals and coverage.
+""".strip()
+
+
+def _visual_meta(uri: str):
+    return {"ui": {"resourceUri": uri}, "openai/outputTemplate": uri}
+
+
+def _visual_result(payload: BaseModel, summary: str, max_bytes: int) -> CallToolResult:
+    if len(payload.model_dump_json().encode()) > max_bytes:
+        raise ToolError("Visual response too large. Request fewer fields or rows.")
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary)],
+        structured_content=payload.model_dump(mode="json"),
+    )
+
+
 USER_IDENTITY_INSTRUCTIONS = (
     "Recommendation tools (get_recommendations, get_recommendation_score) "
     "automatically scope to the authenticated user. Do not pass a user argument for "
@@ -127,12 +160,15 @@ the authenticated user when known. Filter dates/times and present only that user
 Omitting user is a compatibility fallback for the authenticated user, NEVER all users.
 
 WATCH STATISTICS
-Use get_watch_statistics once for viewing totals, trends, popular titles, activity,
-viewer breakdowns, engagement, and comparisons. Never enumerate users or combine
+Use get_watch_statistics once for data or show_watch_statistics once for visual reports.
+These cover totals, trends, popular titles, viewer breakdowns, engagement and comparisons. Never enumerate users or combine
 get_watch_history pages for analytics. Default to self. For an explicitly server-wide
 question use scope=server. For another viewer use scope=user with a reviewed label.
 Both require an administrator. Include all requested breakdowns in the same call.
 For most watched content sort item or series by playback_count descending.
+For combined movie and series rankings use two sorted breakdowns [media_type,item] and
+[media_type,series] with limit 100, and ranked sections with category movies and series.
+Use the requested play count or duration measure. Never imply truncated results are complete.
 Use active_users for distinct viewers. Ratings are a different measure.
 Report the returned boundaries, population and coverage. Permission failures, missing
 mappings and unavailable data are not zero activity. Do not fall back to legacy history.
@@ -381,6 +417,11 @@ class PlexIntelMCPServer(MCPServer):
         auth = get_current_mcp_auth_context()
         if auth is None or (auth.auth_method == "jwt" and not auth.plex_username):
             return _mcp_auth_required_result()
+        if name in PRIVATE_TOOLS:
+            if auth.auth_method != "jwt" or not (auth.user_id and auth.email and auth.plex_username):
+                return _mcp_auth_required_result()
+            if set(arguments or {}) - PRIVATE_TOOLS[name]:
+                raise ToolError("Unsupported visual query parameter.")
         if name == "get_watch_statistics" and set(arguments or {}) - analytics.Query.model_fields.keys():
             raise ToolError("Unsupported watch statistics parameter.")
         try:
@@ -1261,6 +1302,7 @@ def _build_mcp_server() -> MCPServer:
             POSTER_RESPONSE_INSTRUCTIONS,
             RECENT_ADDITIONS_UI_INSTRUCTIONS,
             WATCH_HISTORY_INSTRUCTIONS,
+            VISUAL_INSTRUCTIONS,
         )
         if part
     ]
@@ -1573,7 +1615,7 @@ def _build_mcp_server() -> MCPServer:
     @tool(
         name="get_watch_statistics",
         description=(
-            "Retrieve watch statistics in one call for movies and TV episodes. Default self. "
+            "Retrieve watch statistics data. Use show_watch_statistics for visual reports. Default self. "
             "Server or reviewed user scopes require an OAuth administrator. Request last hours "
             "or days, exact start/end (exclusive) with offsets, or a local calendar period. "
             "Use breakdowns for users, time, clients or popular items. Sort rankings by a selected "
@@ -1604,6 +1646,37 @@ def _build_mcp_server() -> MCPServer:
             raise ToolError(f"Watch statistics unavailable ({exc.args[0]}). No totals returned.") from None
         except ValueError:
             raise ToolError("Invalid watch statistics request. Check scope, metrics and period.") from None
+
+    @tool(
+        name="show_watch_statistics",
+        description=(
+            "Show authorized watch statistics as an interactive dashboard. Use once for visual requests. "
+            "Supply query with period, metrics, scope (server only when explicit, admin only), filters, "
+            "breakdowns and optional compare=previous_period. Personal analytics are disabled. "
+            "Select sections using requested metrics and breakdown IDs. Use unsorted day for time_series, "
+            "sort by the chosen metric for ranked. Reuse query and modify presentation on follow-ups. "
+            "No input rows or duplicate text tables."
+        ),
+        meta=_visual_meta(WATCH_URI),
+    )
+    async def mcp_show_watch_statistics(
+        query: analytics.Query,
+        presentation: dashboard.Dashboard | None = None,
+    ) -> Annotated[CallToolResult, dashboard.DashboardResult]:
+        try:
+            layout = presentation or dashboard.defaults(query)
+            layout.validate_selection(query)
+            report = await mcp_get_watch_statistics(**query.model_dump())
+            payload = dashboard.DashboardResult(query=query, report=report, presentation=layout)
+        except ValueError:
+            raise ToolError("Check the requested metrics, breakdowns and comparison.") from None
+        current = report.current
+        return _visual_result(
+            payload,
+            f"{report.source} · {report.scope} · {current.start} to {current.end_exclusive} (exclusive). "
+            f"{current.totals.plays} qualifying plays. See the report for coverage.",
+            128 * 1024,
+        )
 
     @tool(
         name="get_watch_history",
@@ -1688,6 +1761,23 @@ def _build_mcp_server() -> MCPServer:
     def recent_library_additions_widget() -> str:
         return _read_recent_additions_widget()
 
+    def visual_resource(uri: str, name: str, filename: str, description: str, *, posters=False):
+        domains = [RECENT_ADDITIONS_POSTER_ORIGIN] if posters else []
+
+        @mcp.resource(
+            uri, name=name, description=description, mime_type=RECENT_ADDITIONS_WIDGET_MIME_TYPE,
+            meta={
+                "ui": {"prefersBorder": True, "csp": {"resourceDomains": domains, "connectDomains": []}},
+                "openai/widgetDescription": description,
+                "openai/widgetCSP": {"resource_domains": domains, "connect_domains": []},
+                "openai/widgetPrefersBorder": True,
+            },
+        )
+        def visual_widget() -> str:
+            return RECENT_ADDITIONS_WIDGET_PATH.with_name(filename).read_text(encoding="utf-8")
+
+    visual_resource(WATCH_URI, "watch-statistics", "watch_statistics.html",
+                    "Interactive watch report with definitions and coverage. Do not duplicate the report.")
     return mcp
 
 
