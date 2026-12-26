@@ -5,7 +5,7 @@ import { build } from 'esbuild'
 import { firefox } from 'playwright'
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/ext-apps'
 
-const html = await readFile(new URL('../../api/resources/recent_library_additions.html', import.meta.url), 'utf8')
+const recentHtml = await readFile(new URL('../../api/resources/recent_library_additions.html', import.meta.url), 'utf8')
 const origin = 'https://plexintel.kabolly.com'
 const poster = key => `${origin}/api/posters/${key}?w=180`
 const movie = { title: 'Movie <b>fixture</b>', media_type: 'movie', year: 2026,
@@ -16,7 +16,7 @@ const result = { items: [movie, episode], count: 2, days: 7 }
 const empty = { items: [], count: 0 }
 const host = { hostInfo: { name: 'Fixture', version: '1' }, hostCapabilities: {}, hostContext: {},
   protocolVersion: LATEST_PROTOCOL_VERSION }
-const csp = `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src ${origin}`
+const posterCsp = `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src ${origin}`
 let browser
 before(async () => {
   browser = await firefox.launch({ executablePath: process.env.PLAYWRIGHT_FIREFOX_EXECUTABLE_PATH })
@@ -25,7 +25,10 @@ after(async () => { await browser?.close() })
 
 // Run the exact packaged resource as opaque srcdoc. All requests are intercepted,
 // including the canonical HTTPS URLs. No real user data, server, cookies or DNS.
-async function widget(t, { legacy, official = false, payload = result, deferResize = false } = {}) {
+async function widget(t, { resource = 'recent_library_additions', legacy, official = false, payload = result, deferResize = false } = {}) {
+  const html = resource === 'recent_library_additions' ? recentHtml :
+    await readFile(new URL(`../../api/resources/${resource}.html`, import.meta.url), 'utf8')
+  const csp = resource === 'watch_statistics' ? posterCsp.replace(origin, "'none'") : posterCsp
   const page = await browser.newPage()
   const requests = [], errors = []
   page.setDefaultTimeout(12000)
@@ -39,6 +42,15 @@ async function widget(t, { legacy, official = false, payload = result, deferResi
     if (url === 'https://host.invalid/') return route.fulfill({ contentType: 'text/html',
       body: '<iframe width="950" height="700" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>' })
     requests.push(url)
+    if (resource === 'recommendations' && [42, 44, 45].some(k => poster(k) === url)) {
+      const tone = url === poster(42) ? '#246760' : url === poster(44) ? '#804133' : '#37517f'
+      return route.fulfill({ contentType: 'image/svg+xml', body:
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 270" width="180" height="270">
+          <rect width="180" height="270" fill="${tone}"/><circle cx="110" cy="115" r="53" fill="#f5cb85"/>
+          <path d="M0 85L130 220L180 140V270H0Z" fill="#122d3a"/><path d="M0 240L180 130V270H0Z" fill="#081a28"/>
+          <text x="90" y="47" font-size="17" font-family="sans-serif" fill="#fff" text-anchor="middle">SAMPLE</text>
+        </svg>` })
+    }
     if (url === poster(42)) return route.fulfill({ contentType: 'image/svg+xml',
       body: '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="270"><rect width="180" height="270" fill="navy"/></svg>' })
     return route.abort()
@@ -65,7 +77,7 @@ async function widget(t, { legacy, official = false, payload = result, deferResi
       if (event.source === iframe.contentWindow) window.messages.push(event.data)
     })
     if (window.start) await window.start(iframe.contentWindow, result)
-    const prelude = legacy ? '<script>window.openai={toolOutput:' + JSON.stringify(legacy) + '}</script>' : ''
+    const prelude = legacy ? '<script>window.openai={toolOutput:' + JSON.stringify(legacy).replaceAll('<', '\\u003c') + '}</script>' : ''
     const defer = deferResize
       ? '<script>window.framesPending=[];window.requestAnimationFrame=f=>framesPending.push(f)</script>' : ''
     iframe.srcdoc = `<meta http-equiv="Content-Security-Policy" content="${csp}">` + defer + prelude + html

@@ -4,7 +4,7 @@ import { isValidTimeZone } from '../src/lib/dateTime'
 export type Registry = Record<string, { label: string, labels?: Record<string, string>, formats: string[] }>
 const size = choices(['small', 'medium', 'large'])
 const label = string().trim().min(1).max(100)
-const localized = {
+export const localized = {
   timezone: string().max(64).regex(/^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)*$/)
     .refine(isValidTimeZone).nullish(),
   locale: string().regex(/^[a-zA-Z]{2,3}(-[a-zA-Z]{4})?(-([a-zA-Z]{2}|[0-9]{3}))?$/)

@@ -59,6 +59,7 @@ interface View<T> {
   name: string
   normalize: (value: unknown) => T | null
   render: (value: T) => void
+  clearPrivate?: () => void
   status: (message: string) => void
 }
 
@@ -76,10 +77,26 @@ export async function connectView<T>(view: View<T>) {
   const status = (message: string) => {
     if (!signal.aborted && last === undefined) view.status(message)
   }
-  const unavailable = () => status('The tool did not supply usable results.')
+  // Private apps never keep the last successful DOM through a replacement or denial.
+  let standard = false
+  let cancelled = false
+  function clear() {
+    if (!view.clearPrivate) return
+    last = undefined
+    view.clearPrivate()
+  }
+  function unavailable() {
+    clear()
+    status('The tool did not supply usable results.')
+  }
   function deliver(value: unknown) {
     if (signal.aborted) return
-    const result = view.normalize(value)
+    let result: T | null
+    try {
+      result = view.normalize(value)
+    } catch {
+      return unavailable()
+    }
     if (result === null) return unavailable()
     // Compare canonical, visible data only. Keep the DOM for repeated delivery,
     // but allow later updates (including a transition back to an earlier value).
@@ -90,16 +107,27 @@ export async function connectView<T>(view: View<T>) {
   }
 
   function legacy(output: unknown) {
+    if (standard && view.clearPrivate) return
     if (output == null) return
     if (typeof output === 'object' && 'isError' in output && output.isError) return unavailable()
     deliver(typeof output === 'object' && 'structuredContent' in output ? output.structuredContent : output)
   }
   window.addEventListener('openai:set_globals', event => {
-    legacy((event as CustomEvent).detail?.globals?.toolOutput)
+    const globals = (event as CustomEvent).detail?.globals
+    if (!globals || typeof globals !== 'object') return
+    if (view.clearPrivate) {
+      if (globals.toolOutput?.isError) return unavailable()
+      if ((!standard && 'toolInput' in globals) || ('toolOutput' in globals && globals.toolOutput == null)) {
+        clear()
+        status('Waiting for updated results…')
+      }
+    }
+    legacy(globals.toolOutput)
   }, { signal })
   legacy((window as Window & { openai?: { toolOutput?: unknown } }).openai?.toolOutput)
 
   function dispose() {
+    clear()
     listeners.abort()
     stopResize?.()
   }
@@ -110,9 +138,27 @@ export async function connectView<T>(view: View<T>) {
     setTimeout(() => void app.close(), 0)
     return {}
   }
-  app.ontoolcancelled = () => status('The tool call was cancelled.')
-  app.ontoolresult = result => result.isError ? unavailable() : deliver(result.structuredContent)
-  app.onerror = unavailable
+  if (view.clearPrivate) {
+    app.ontoolinput = app.ontoolinputpartial = () => {
+      cancelled = false
+      clear()
+      status('Waiting for updated results…')
+    }
+  }
+  app.ontoolcancelled = () => {
+    standard = cancelled = true
+    clear()
+    status('The tool call was cancelled.')
+  }
+  app.ontoolresult = result => {
+    standard = true
+    if (cancelled && view.clearPrivate) return
+    if (result.isError) return unavailable()
+    deliver(result.structuredContent)
+  }
+  app.onerror = () => {
+    if (standard || !view.clearPrivate || last === undefined) unavailable()
+  }
   try {
     await app.connect(new ParentTransport(), { timeout: 10_000 })
     if (!signal.aborted) stopResize = app.setupSizeChangedNotifications()

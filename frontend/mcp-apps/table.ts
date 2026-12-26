@@ -12,7 +12,8 @@ interface Dataset<T extends Row> {
   defaults: Column[]
   key: (row: T) => string
   composites: Composites
-  image: (row: T, column: Column) => HTMLElement
+  image?: (row: T, column: Column) => HTMLElement
+  customCell?: (row: T, column: Column) => HTMLElement | undefined
   // Some existing views group related values in a single default cell.
   decorateDefault?: (cell: HTMLElement, row: T, column: Column, spec: Presentation) => void
 }
@@ -64,7 +65,7 @@ export function tableView<T extends Row>(root: HTMLElement, dataset: Dataset<T>)
     fragment.append(header)
     const occurrences = new Map<string, number>()
     const used = new Set<string>()
-    for (const item of ordered(items, spec, fields)) {
+    const buildRow = (item: T) => {
       const base = dataset.key(item)
       const occurrence = (occurrences.get(base) ?? 0) + 1
       occurrences.set(base, occurrence)
@@ -83,7 +84,10 @@ export function tableView<T extends Row>(root: HTMLElement, dataset: Dataset<T>)
         cell.dataset.size = size
         if (c.align) cell.style.textAlign = c.align
         cell.append(textNode('label', label))
-        if (format === 'image') {
+        const custom = dataset.customCell?.(item, c)
+        if (custom) {
+          cell.append(custom)
+        } else if (format === 'image' && dataset.image) {
           cell.append(dataset.image(item, c))
         } else {
           const full = print(item)
@@ -104,9 +108,12 @@ export function tableView<T extends Row>(root: HTMLElement, dataset: Dataset<T>)
         if (!spec.columns) dataset.decorateDefault?.(cell, item, c, spec)
         row.append(cell)
       }
-      fragment.append(row)
+      return row
     }
+    for (const item of ordered(items, spec, fields)) fragment.append(buildRow(item))
     for (const key of rows.keys()) if (!used.has(key)) rows.delete(key)
     root.replaceChildren(fragment)
+    // The caller supplies the next batch in the same precomputed global order.
+    return (next: T[]) => root.append(...next.map(buildRow))
   }
 }
