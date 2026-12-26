@@ -199,6 +199,7 @@ def get_agent_recommendations(
     limit: int = 100,
     min_score: Optional[float] = None,
     max_score: Optional[float] = None,
+    sort: list[str] | None = None,
 ) -> AgentRecommendationsResponse:
     view_key = resolve_recommendation_view(view=view, media_type=media_type)
     view_was_supplied = isinstance(view, str) and bool(view.strip())
@@ -213,7 +214,7 @@ def get_agent_recommendations(
         show_rating_key=None,
         season_rating_key=None,
         search=None,
-        sort=None,
+        sort=sort,
         display_threshold=0.0,
         score_min=min_score,
         score_max=max_score,

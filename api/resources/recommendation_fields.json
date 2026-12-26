@@ -1,0 +1,16 @@
+{
+  "rank": {"label": "Rank", "formats": ["integer"]},
+  "poster_url": {"label": "Poster", "formats": ["image"]},
+  "title": {"label": "Title", "formats": ["text", "title_year", "series_title"]},
+  "year": {"label": "Year", "formats": ["integer"]},
+  "media_type": {"label": "Media type", "formats": ["text"]},
+  "score": {"label": "Predicted engagement", "formats": ["percent"]},
+  "summary": {"label": "Synopsis", "formats": ["long_text", "text"]},
+  "genres": {"label": "Genres", "formats": ["list", "text"]},
+  "duration": {"label": "Runtime", "formats": ["duration"]},
+  "scored_at": {"label": "Scored", "formats": ["datetime", "date", "time"]},
+  "title_traits": {"label": "Title Traits", "formats": ["text"]},
+  "taste_match": {"label": "Taste Match", "formats": ["long_text"]},
+  "explanation": {"label": "Legacy explanation", "formats": ["long_text"]},
+  "why": {"label": "Evidence", "formats": ["text"]}
+}

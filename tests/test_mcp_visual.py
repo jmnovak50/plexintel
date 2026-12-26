@@ -126,9 +126,10 @@ def test_visual_inventory_and_csp():
             for path in ("/mcp", "/mcp/"):
                 tools = {t["name"]: t for t in (await rpc("tools/list", {}, path=path))["tools"]}
                 resources = (await rpc("resources/list", {}, path=path))["resources"]
-                assert len(resources) == 2 and len(tools) == 16
+                assert len(resources) == 3 and len(tools) == 17
                 for tool, uri, domains in (
                     ("show_watch_statistics", m.WATCH_URI, []),
+                    ("show_recommendations", m.RECOMMENDATIONS_URI, ["https://plexintel.kabolly.com"]),
                 ):
                     info = tools[tool]["_meta"]
                     assert info["ui"]["resourceUri"] == info["openai/outputTemplate"] == uri
@@ -141,6 +142,162 @@ def test_visual_inventory_and_csp():
                     assert "ui/initialize" in item["text"]
                     assert all(v not in item["text"] for v in ("fixture.jwt.token", ADMIN["email"], "trr_pub_", "tracearr.kabolly"))
     anyio.run(run)
+
+
+def test_recommendation_wire_projection_and_continuity():
+    from api.services.agent_tool_service import AgentRecommendation, AgentRecommendationsResponse
+
+    items = [AgentRecommendation(
+        rating_key=n, title=f"Fixture {n}", score=1 - n / 1000, media_type="movie", year=2023,
+        title_traits=["Existing trait"], explanation="Prior label", summary="Existing synopsis",
+        viewing_history_connection={"display_text": "Existing factual match", "private": "omit-this-key"},
+    ) for n in range(1, 251)]
+    def fetch(user, limit, **kwargs):
+        return AgentRecommendationsResponse(user=user, count=limit, items=items[:limit])
+
+    async def run():
+        async with wire() as rpc:
+            for path in ("/mcp", "/mcp/"):
+                args = {"view": "movies", "min_score": .7, "order_by": {"field": "score", "direction": "desc"}}
+                original = (await rpc("get_recommendations", {"view": "movies", "min_score": .7, "limit": 25}, path=path))["structuredContent"]
+                result = await rpc("show_recommendations", args, path=path)
+                assert not result.get("isError"), result
+                data = result["structuredContent"]
+                assert [c["type"] for c in result["content"]] == ["text"]
+                assert data["count"] == 25
+                assert [(r["rating_key"], r["score"]) for r in data["items"]] == [
+                    (r["rating_key"], r["score"]) for r in original["items"]]
+                assert [r["rank"] for r in data["items"]] == list(range(1, 26))
+                assert "Existing factual" not in str(data)
+                layout = data["presentation"]
+                layout["columns"].extend([{"field": "summary"}, {"field": "why"}])
+                layout["layout"] = "cards"
+                again = await rpc("show_recommendations", {**data["query"], "presentation": layout}, path=path)
+                updated = again["structuredContent"]
+                assert updated["query"] == data["query"] and updated["presentation"]["layout"] == "cards"
+                first = updated["items"][0]
+                assert first["score"] == .999 and first["poster_url"].endswith("/api/posters/1?w=180")
+                assert first["summary"] == "Existing synopsis" and first["title_traits"] == ["Existing trait"]
+                assert first["taste_match"] == "Existing factual match" and first["explanation"] == "Prior label"
+                assert "omit-this-key" not in str(updated) and ADMIN["email"] not in str(updated)
+                assert source.call_args.kwargs["sort"] == ["predicted_probability:desc"]
+                assert source.call_args.kwargs["user"] == "test"
+                full = await rpc("show_recommendations", {"limit": 250, "user": "other",
+                    "order_by": {"field": "year", "direction": "asc"}}, path=path)
+                assert full["structuredContent"]["count"] == 250
+                assert source.call_args.kwargs["sort"] == ["year:asc"]
+                assert source.call_args.kwargs["user"] == "other"
+    with patch.object(m, "get_agent_recommendations", side_effect=fetch) as source:
+        anyio.run(run)
+        assert source.call_count == 8
+
+
+@pytest.mark.parametrize("args", [
+    {"user": "other"}, {"limit": 251}, {"limit": 0}, {"limit": True}, {"rows": []},
+    {"score": .8}, {"handle": "expired"}, {"order_by": {"field": "score;"}}, {"view": "shows", "media_type": "movie"},
+    {"presentation": {"columns": [{"field": "score", "format": "text"}]}},
+    {"presentation": {"columns": [{"field": "poster_url", "url": "https://invalid.example"}]}},
+])
+def test_recommendation_rejects_forgery_before_fetch(args):
+    async def run():
+        async with wire() as rpc:
+            result = await rpc("show_recommendations", args, dict(ADMIN, is_admin=False))
+            assert result["isError"] and "structuredContent" not in result
+    with patch.object(m, "get_agent_recommendations") as source:
+        anyio.run(run)
+        source.assert_not_called()
+
+
+def test_recommendation_payload_limit_and_owner_check():
+    from api.services.agent_tool_service import AgentRecommendation, AgentRecommendationsResponse
+
+    row = AgentRecommendation(rating_key=1, title="Fixture", score=.75, media_type="movie", summary="x" * 5000)
+    async def run():
+        async with wire() as rpc:
+            for owner, count in [("test", 250), ("someone-else", 1)]:
+                page = AgentRecommendationsResponse(user=owner, count=count, items=[row] * count)
+                with patch.object(m, "get_agent_recommendations", return_value=page):
+                    result = await rpc("show_recommendations", {
+                        "limit": count, "presentation": {"columns": [{"field": "summary"}]}
+                    })
+                    assert result["isError"] and "structuredContent" not in result
+                    assert "xxxxx" not in str(result) and "someone-else" not in str(result)
+    anyio.run(run)
+
+
+def test_visual_recommendations_postgres_page_parity():
+    """Real ordering, suppression, LIMIT, model mapping and wire output on connection-private data."""
+    import json
+    import os
+    import time
+    from contextlib import closing
+    from statistics import median
+
+    import psycopg2
+    from psycopg2.extensions import parse_dsn
+    from psycopg2.extras import RealDictCursor
+
+    from api.services import agent_tool_service as svc, recommendation_query_service as queries
+
+    dsn = os.environ.get("PLEXINTEL_STATS_TEST_DSN")
+    if not dsn:
+        pytest.skip("Requires isolated PostgreSQL")
+    assert parse_dsn(dsn)["host"].startswith("/tmp/plexintel-stats-pg")
+
+    def fixture_query(**kwargs):
+        sql, values = queries._build_recommendations_query(**kwargs)
+        return sql.replace("public.user_feedback", "pg_temp.feedback_fixture"), values
+
+    async def run():
+        async with wire() as rpc:
+            for n in (25, 50, 100, 250):
+                args = {"view": "movies", "limit": n, "min_score": .50}
+                layout = {"columns": [{"field": k} for k in
+                    ("poster_url", "title", "year", "score", "duration", "genres", "summary", "why")]}
+                expected = (await rpc("get_recommendations", args))["structuredContent"]["items"]
+                timings = []
+                for _ in range(3):
+                    start = time.perf_counter()
+                    result = await rpc("show_recommendations", {**args, "presentation": layout})
+                    timings.append((time.perf_counter() - start) * 1000)
+                    data = result["structuredContent"]
+                    assert len(data["items"]) == len(expected) == n
+                    actual = [(r["rating_key"], r["score"]) for r in data["items"]]
+                    assert actual == [(r["rating_key"], r["score"]) for r in expected]
+                    assert actual == [(k, 1.0 - (k // 2) / 1000) for k in range(2, n + 2)]
+                    assert all(r["taste_match"] is None and r["title_traits"] == ["Existing trait"]
+                               for r in data["items"])
+                print("visual benchmark", n, "rows", len(json.dumps(data, separators=(",", ":")).encode()),
+                      "JSON bytes", round(median(timings), 2), "median ms")
+            custom = await rpc("show_recommendations", {"view": "movies", "limit": 1,
+                "order_by": {"field": "score", "direction": "asc"}})
+            assert custom["structuredContent"]["items"][0]["rating_key"] == 300
+
+    with closing(psycopg2.connect(dsn, cursor_factory=RealDictCursor)) as conn:
+        with conn.cursor() as q:
+            q.execute("""
+                CREATE TEMP TABLE expanded_recs_w_label_v AS
+                SELECT i AS rating_key, 'test'::text username, 'Test'::text friendly_name,
+                  'Fixture ' || i title, 1.0::float8 - (i / 2) / 1000.0::float8 predicted_probability,
+                  'Legacy text'::text semantic_themes, 2023 AS year, 'Drama, Adventure'::text genres,
+                  NULL::text show_title, NULL::int season_number, NULL::int episode_number,
+                  'movie'::text media_type, now() scored_at, NULL::int show_rating_key, NULL::int parent_rating_key,
+                  NULL::text poster_path, NULL::text actors, NULL::text directors,
+                  repeat('An invented story about a windswept island. ', 8) summary,
+                  6475000 duration, 8.0 rating, now() added_at
+                FROM generate_series(1, 300) i;
+                CREATE TEMP TABLE feedback_fixture AS
+                SELECT 1 rating_key, 'test'::text username, 'never_watch'::text feedback, true suppress,
+                    'never_watch'::text reason_code, NULL::text plex_watchlist_status, now() modified_at,
+                    now() created_at, 1 id;
+            """)
+        with (
+            patch.object(svc, "_get_conn", return_value=conn),
+            patch.object(svc, "_build_recommendations_query", side_effect=fixture_query),
+            patch.object(queries, "_positive_label_array_sql", return_value="ARRAY['Existing trait']::text[]"),
+            patch.object(svc, "attach_viewing_connections"),
+        ):
+            anyio.run(run)
 
 
 @pytest.mark.parametrize("duration,metric,groups,kind", [

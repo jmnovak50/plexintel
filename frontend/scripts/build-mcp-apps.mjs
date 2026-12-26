@@ -7,6 +7,7 @@ const read = path => readFile(new URL(path, root), 'utf8')
 const apps = [
   ['recent_library_additions', 'PlexIntel recent library additions'],
   ['watch_statistics', 'PlexIntel watch statistics'],
+  ['recommendations', 'PlexIntel recommendations'],
 ]
 
 async function bundle(name, title) {

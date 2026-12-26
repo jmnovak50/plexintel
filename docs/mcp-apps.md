@@ -1,5 +1,137 @@
 # PlexIntel MCP Apps
 
+## Choosing a private visual query
+
+Use a single visual call for a dashboard, chart, ranked list or interactive recommendation page.
+The two original get tools remain available to clients that need data or plain text.
+The server still exposes both MCP mount paths. The 17 tools include three with UI resources.
+
+| Tool | Static resource | Data contract |
+|---|---|---|
+| `show_watch_statistics` | `ui://plexintel/watch-statistics-v1.html` | `watch-dashboard/1` contains the query, validated presentation and the service's `watch-statistics/1` report |
+| `show_recommendations` | `ui://plexintel/recommendations-v1.html` | `recommendations/1` contains query options, presentation, source, count and projected recommendations |
+| `render_recent_library_additions` | `ui://plexintel/recent-library-additions.html` | Existing items, count, optional days and presentation |
+
+Each private tool calls the existing authenticated service. A short text block accompanies
+`structuredContent`. Clients without Apps support can display those values directly. A client
+that discards structured results gets only the short summary. Do not automatically query
+again, call a separate poster tool or repeat a rendered report in the assistant reply.
+
+### Analytics
+
+Pass an existing `get_watch_statistics` input object under `query`. Only explicit server
+requests use server scope. Authorization checks the mapped JWT user and current administrator
+status before contacting Tracearr. Personal and named reporting stay disabled. Never retry a
+denial as a server request or rebuild totals from legacy history.
+
+```json
+{
+  "query": {
+    "scope": "server",
+    "period": {"last": 72, "unit": "hours"},
+    "timezone": "America/Chicago",
+    "compare": "previous_period",
+    "metrics": ["playback_count", "watch_time_ms", "active_users", "average_engagement"],
+    "breakdowns": [
+      {"id": "days", "dimensions": ["day"]},
+      {"id": "clients", "dimensions": ["platform"]},
+      {"id": "viewers", "dimensions": ["user"], "sort": {"metric": "watch_time_ms"}}
+    ]
+  },
+  "presentation": {
+    "sections": [
+      {"type": "kpi", "metrics": ["playback_count", "watch_time_ms", "active_users"]},
+      {"type": "time_series", "breakdown": "days", "metric": "watch_time_ms"},
+      {"type": "distribution", "breakdown": "clients", "metric": "playback_count", "orientation": "vertical"},
+      {"type": "ranked", "breakdown": "viewers", "metric": "watch_time_ms"},
+      {"type": "table", "breakdown": "clients", "metrics": ["active_users", "average_engagement"]}
+    ]
+  }
+}
+```
+
+* Omit presentation for totals plus a view of each requested group. Otherwise specify
+  1–8 ordered sections. KPI cards and tables accept ordered `metrics`. Only totals support
+  comparisons. Set `comparison` to false to hide them. Enable `query.compare` before
+  requesting them. A breakdown table includes the selected dimensions in query order.
+* Bar and distribution charts use the returned measure for each group. Choose `bar`
+  or `distribution` with horizontal (default) or vertical orientation. A `time_series`
+  requires one unsorted time dimension. Gaps never count as zero. Focus a point to
+  read its value or expand the data table. Ranking requires a service sort on that
+  metric before limiting. A combined movie and show report can request two ranked
+  groups with dimensions `["media_type","item"]` and `["media_type","series"]` and
+  the corresponding section `category` of `movies` and `series`. These display subsets
+  of the returned groups. A truncated list may omit entries even within a category.
+* Set `source_position` to `header` or `footer`. Use `expand_definitions` and
+  `expand_coverage` to open those disclosures by default. The exact window and
+  runtime coverage remain visible.
+* Use the reporting timezone for bucket boundaries. Section precision accepts 0–6
+  decimal places. Durations represent recorded milliseconds. Average engagement is a
+  fraction. Its difference displays in percentage points and the service supplies the
+  relative change in percent units. Missing data, undefined changes, unknown runtime
+  coverage and open plays retain distinct indicators. Viewer labels are local to a
+  report. Do not equate those labels across calls.
+* Existing bounds apply to the complete analytical query, including comparisons.
+  They include 31 days per window, 2,000 history rows, 25 upstream requests, 12 seconds,
+  a maximum of five breakdowns with at most 100 groups each in the result and the
+  configured rate and concurrency safeguards. The visual response also has a 128 KiB
+  structured payload ceiling. Reduce the selection if it exceeds the budget.
+
+### Predictive recommendations
+
+```json
+{
+  "view": "movies",
+  "limit": 25,
+  "order_by": {"field": "score", "direction": "desc"},
+  "presentation": {
+    "layout": "table",
+    "columns": [
+      {"field": "poster_url"}, {"field": "title"}, {"field": "rank"},
+      {"field": "year"}, {"field": "score", "precision": 1}, {"field": "why"}
+    ]
+  }
+}
+```
+
+Omit `user` for the authenticated viewer. Only an administrator may request another user.
+Supported views are movies, episodes, shows, seasons and all. Compatible media type aliases
+and min_score/max_score filters work as in the existing query. The default count is 25,
+with a range of 1–250. Global `order_by` accepts score, year, title or media_type before
+limiting. Default order is descending score with rating-key tie-breaking. Local sorting
+changes the order of the returned selection only. Rank remains the server position.
+
+The shared columns also support `summary`, `genres`, `duration`, `media_type`, `scored_at`,
+`title_traits`, `taste_match` and `explanation`. Include `why` for expandable evidence.
+The percentage is the original prediction formatted for display. Shows and seasons use
+existing eligible episode rollups. Title Traits are selected SHAP-derived media associations.
+Taste Match uses only the existing factual display text. Legacy text is labeled separately.
+None establishes causality or a contribution percentage. Missing evidence stays unavailable.
+The visual query projects optional details only when selected. Its structured response
+has a 1 MiB ceiling. Images load lazily. The view adds up to 25 rows per batch from the
+same response and changing layout preserves the loaded elements.
+
+### Follow-ups and privacy
+
+A conversational change is a new service request. For watch analytics send the previous
+result's `query` and `presentation` fields only. For recommendations spread the query fields
+at the top level and include `presentation`. Edit just the requested options. For example,
+keep the `clients` breakdown ID while replacing platform with device, add a previous-period
+comparison, remove duration from the selected columns, append summary or why, or set
+`layout` to `cards`. Preserve limits, filters, scope, ranking, timezone and period.
+If prior options are unavailable, ask for the missing constraints. The host supplies this
+continuity. The server stores no conversation or result and checks authorization anew.
+A rolling period moves with time and the library or predictions can change between calls.
+
+Both private apps accept tool results only through the host. Resource reads contain static
+code. No render API accepts private rows, scores or handles. The analytics app requests
+no external resources and the recommendation app allows only canonical PlexIntel posters.
+Neither app makes data API requests. The host receives the authorized structured data.
+A replacement input, failed result, cancellation or teardown clears private content when
+the host signals that event. Standard delivery takes priority over later legacy data.
+Clearing the current frame cannot erase transcripts, screenshots, cached result payloads
+or other frames retained by a host. An embedding host controls its own delivery and display.
+
 ## Choosing a poster presentation
 
 For a recent-additions table or cards, call `get_recent_library_additions`, then
@@ -202,7 +334,7 @@ Future datasets can bind their own field registry to `Presentation`, supply a
 row schema, stable key function, image policy, predefined composites and default
 columns to `presentation.ts` and `table.ts`, then connect through `bridge.ts`.
 Each dataset remains responsible for authorization and data minimization.
-No other tool is migrated by this change.
+The two private queries share this bridge and use their own typed result validators.
 
 ## Bridge contract
 
@@ -210,7 +342,7 @@ The [MCP Apps lifecycle](https://github.com/modelcontextprotocol/ext-apps/blob/m
 is separate from Python SDK server initialization. The reusable module in
 `frontend/mcp-apps/bridge.ts` binds each view's name, normalizer, renderer and
 accessible status handler. Future views must provide their own payload validation
-and preserve their own authorization boundaries. Only recent additions ships here.
+and preserve their own authorization boundaries.
 
 * Register standard handlers and the two OpenAI compatibility paths before
   connecting. A valid global result can render immediately, even on a legacy host.
@@ -226,7 +358,7 @@ and preserve their own authorization boundaries. Only recent additions ships her
   and HTTP origin restrictions remain independent.
 * Render only normalized tool results. Ignore repeated equivalent data within a
   single frame. A valid empty list, invalid result, cancellation and initialization
-  failure are distinct. Keep a valid display if the other path fails. Stop resize
+  failure are distinct. Recent additions keeps a valid result if another path fails. Stop resize
   observation and event listeners at teardown.
 * Poster URLs must match the item's canonical HTTPS path and width on the existing
   resource origin. The public poster route uses no widget credential. Missing,
@@ -279,16 +411,27 @@ the host version and test each host independently on desktop and mobile.
 4. Test empty results, multiple episodes, a separate native poster feed and
    a client that omits presentation. A simulated host cannot certify a live host.
 
+5. On each host, use a signed-in administrator to compare server-wide 72-hour
+   totals with the authorized data tool over identical exact boundaries. Check daily
+   watch time, viewer ranks, a platform-to-device follow-up and an explicit 32-day
+   denial. Verify ordinary users cannot access the same report.
+6. Verify 25 eligible movies, unchanged scores, lazy posters and a single widget.
+   Add summaries, switch to cards and expand evidence for the first rank. Check
+   mobile wrapping, the visible count and client behavior for a 250-item request.
+
 Publish the approved release to GitHub first. Verify the exact commit on
 GitHub's `main` with a fresh remote check. Rebuild and compare the widget
 from that commit on Birch. After deployment approval, check Acorn for revision
-and file drift, including the previously deployed two-file overlay. Preserve
+and file drift, including the previously deployed analytics and presentation overlay. Preserve
 the original contents, permissions and absence of each of these runtime paths.
 
 * `api/services/agent_tool_service.py`
 * `api/services/mcp_server.py`
-* `api/services/mcp_presentation.py`
-* `api/resources/recent_addition_fields.json`
+* `api/services/mcp_dashboard.py`
+* `api/services/mcp_recommendations.py`
+* `api/resources/recommendation_fields.json`
+* `api/resources/watch_statistics.html`
+* `api/resources/recommendations.html`
 * `api/resources/recent_library_additions.html`
 
 Stage the matching files and checksums. Verify scheduler state, idle jobs,
@@ -299,6 +442,6 @@ resource bytes, CSP, native images and preserved state. Refresh host caches.
 
 On failure restore the saved set, removing only newly introduced files that
 were absent and still match this release. Repeat the guarded restart, verify
-the original resource and metadata and repeat health, authentication, native
+the original 15 tools, resource and metadata and repeat health, authentication, native
 poster and state checks. No schema change, SPA deployment, new runtime dependency
 or infrastructure update is needed.

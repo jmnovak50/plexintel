@@ -68,6 +68,7 @@ from api.services.mcp_auth import (
 )
 from api.services.mcp_presentation import RecentPresentation
 from api.services import mcp_dashboard as dashboard
+from api.services import mcp_recommendations as recommendations
 from api.services.poster_service import (
     build_public_poster_url,
     fetch_poster_image_for_rating_key,
@@ -107,7 +108,9 @@ POSTER_RESPONSE_INSTRUCTIONS = (
 )
 
 WATCH_URI = "ui://plexintel/watch-statistics-v1.html"
+RECOMMENDATIONS_URI = "ui://plexintel/recommendations-v1.html"
 PRIVATE_TOOLS = {
+    "show_recommendations": {*recommendations.Query.model_fields, "presentation"},
     "show_watch_statistics": {"query", "presentation"},
 }
 
@@ -120,6 +123,12 @@ only explicitly changed options. Keep scope, user, period, timezone, filters, me
 breakdown IDs, limits and column order. Change platform to device in the breakdown dimensions
 while keeping its ID. For comparisons set query.compare=previous_period and enable comparison
 on the totals. Issue a fresh authorized query each turn. Relative windows move and data can change.
+For visual or ranked personalized recommendations, use show_recommendations once. For plain
+data use get_recommendations. Omit user for self. On follow-ups copy the previous recommendation
+query fields as top-level arguments, and the previous presentation. Preserve user, view, media_type,
+limit, score bounds and order_by. Edit only the requested columns or layout. For why add the why column.
+Use the service rank to identify the first result. Title Traits are SHAP-derived associations.
+Taste Match is a factual relationship. Neither proves causation. Never substitute legacy text.
 Never submit result rows, scores or handles. Do not repeat a widget, table or gallery. If no
 widget is supported, use the returned structured data including source, intervals and coverage.
 """.strip()
@@ -1392,7 +1401,8 @@ def _build_mcp_server() -> MCPServer:
     @tool(
         name="get_recommendations",
         description=(
-            "Fetch PlexIntel recommendations for the authenticated user. Use view='shows' for clean "
+            "Fetch PlexIntel recommendations for the authenticated user. For visual requests use "
+            "show_recommendations. Use view='shows' for clean "
             "TV show-level recommendations, view='seasons' for season rollups, "
             "view='movies' for movies, or view='episodes' for individual episodes. "
             "The media_type argument remains supported for backward compatibility "
@@ -1422,6 +1432,47 @@ def _build_mcp_server() -> MCPServer:
             min_score=min_score,
             max_score=max_score,
         )
+
+    @tool(
+        name="show_recommendations",
+        description=(
+            "Display eligible recommendations in a poster table or cards. Omit user for self. Default 25, "
+            "maximum 250. Set view, score bounds and order_by before limiting. Reuse previous query fields "
+            "as top-level arguments for follow-ups. presentation.columns selects exact order, including rank, "
+            "poster_url, title, year, score (predicted engagement), summary, genres, duration, why (expandable "
+            "evidence), title_traits, taste_match and explanation (legacy only). Never send rows or scores. "
+            "Do not call a separate gallery or repeat the table."
+        ),
+        meta=_visual_meta(RECOMMENDATIONS_URI),
+    )
+    def mcp_show_recommendations(
+        user: recommendations.User | None = None,
+        view: recommendations.View | None = None,
+        media_type: recommendations.Media | None = None,
+        limit: recommendations.Limit = 25,
+        min_score: recommendations.Probability | None = None,
+        max_score: recommendations.Probability | None = None,
+        order_by: recommendations.Order | None = None,
+        presentation: recommendations.Layout | None = None,
+    ) -> Annotated[CallToolResult, recommendations.Result]:
+        try:
+            query = recommendations.Query(
+                user=user, view=view, media_type=media_type, limit=limit, min_score=min_score,
+                max_score=max_score, order_by=order_by or recommendations.Order(),
+            )
+        except ValueError:
+            raise ToolError("Check the recommendation filters.") from None
+        resolved = _resolve_mcp_user(query.user)
+        page = get_agent_recommendations(
+            user=resolved, view=view, media_type=media_type, limit=limit,
+            min_score=min_score, max_score=max_score, sort=query.order_by.sql_sort(),
+        )
+        if page.user != resolved or page.count != len(page.items) or not 0 <= page.count <= limit:
+            raise ToolError("Inconsistent recommendation response.")
+        result = recommendations.project(
+            page, query, presentation or recommendations.Layout(), RECENT_ADDITIONS_POSTER_ORIGIN
+        )
+        return _visual_result(result, f"{page.count} eligible PlexIntel recommendations.", 1024 * 1024)
 
     @tool(
         name="get_recommendation_score",
@@ -1778,6 +1829,8 @@ def _build_mcp_server() -> MCPServer:
 
     visual_resource(WATCH_URI, "watch-statistics", "watch_statistics.html",
                     "Interactive watch report with definitions and coverage. Do not duplicate the report.")
+    visual_resource(RECOMMENDATIONS_URI, "recommendations", "recommendations.html",
+                    "Personalized recommendations with optional posters. Do not add a gallery.", posters=True)
     return mcp
 
 

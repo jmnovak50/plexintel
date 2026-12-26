@@ -525,6 +525,116 @@ test('private dashboard clears invalid, failed, cancelled and stale deliveries',
   assert.equal(await frame.locator('#content > *').count(), 0)
 })
 
+function suggestions(count) {
+  return {
+    version: 'recommendations/1', source: 'PlexIntel predictions',
+    query: { limit: count, view: 'movies', order_by: { field: 'score', direction: 'desc' } },
+    presentation: { layout: 'table', columns: columns('poster_url', 'title', 'rank', 'year',
+      { field: 'score', precision: 1 }, 'why') },
+    count, items: Array.from({length: count}, (_, i) => ({
+      rating_key: 42 + i, rank: i + 1, media_type: 'movie', poster_url: poster(42 + i),
+      title: ['Copper Harbor', 'Second Crossing', 'The Windward Road', 'Signal Hill'][i] ?? 'Movie ' + (i + 1),
+      summary: 'Two friends set out to map a changing coastline.', year: i === 1 ? null : 2024 - i % 12,
+      genres: 'Drama, Adventure', duration: 6720000, score: .967 - i * .002,
+      title_traits: i ? [] : ['Coastal settings', 'Ensemble stories'],
+      taste_match: i ? null : 'You watched Island Light. Both films share a director.',
+      explanation: i ? null : 'Maritime adventure',
+    })),
+  }
+}
+
+test('recommendations preserve service rank, lazy canonical posters and separate explanation evidence', async t => {
+  const payload = suggestions(4)
+  const app = await widget(t, { resource: 'recommendations', official: true, payload })
+  const { frame, wait, requests, deliver, send } = app
+  await wait('4 recommendations')
+  const image = frame.locator('article > :first-child img').first()
+  await image.evaluate(i => i.decode())
+  assert.equal(await image.getAttribute('loading'), 'lazy')
+  assert.equal(await image.getAttribute('referrerpolicy'), 'no-referrer')
+  assert.equal(await image.evaluate(i => i.naturalWidth), 180)
+  await frame.locator('.poster-placeholder').first().waitFor()
+  const first = frame.locator('article').first()
+  assert.equal(await first.locator('[data-field=score] .value').innerText(), '96.7%')
+  assert.match(await frame.locator('article').nth(1).innerText(), /No explanation available/)
+  await first.locator('summary').click()
+  for (const pattern of [/Title Traits/, /Taste Match/, /Legacy explanation/, /Neither establishes/]) {
+    assert.match(await first.innerText(), pattern)
+  }
+  const before = await image.elementHandle()
+  await frame.getByRole('button', { name: 'Cards' }).click()
+  assert.ok(await before.evaluate(el => el.isConnected))
+  assert.equal(await frame.locator('details[open]').count(), 1)
+  await frame.getByRole('button', { name: 'Table' }).click()
+  await frame.evaluate(() => scrollTo(0,0))
+  await evidence(app, 'recommendations-950')
+  for (const width of [660,375,320]) {
+    await resize(app, width)
+    if (width <= 375) assert.ok((await frame.locator('#window-summary').boundingBox()).height < 25)
+    if (width === 375) await evidence(app, 'recommendations-375')
+  }
+  assert.deepEqual(requests.sort(), [42,43,44,45].map(poster))
+  await frame.locator('select').selectOption('score:asc')
+  assert.equal(await first.locator('[data-field=rank] .value').textContent(), '4')
+  await deliver({ ...payload, items: payload.items.map(r => ({...r, score: 99})) })
+  await wait('usable results')
+  assert.equal(await frame.locator('article').count(), 0)
+  await deliver(payload)
+  await wait('4 recommendations')
+  await send({ method: 'ui/notifications/tool-result', params: { content: [], isError: true } })
+  await wait('usable results')
+  assert.equal(await frame.locator('img').count(), 0)
+})
+
+test('legacy recommendation cards handle missing data, unsafe URLs and presentation-only updates', async t => {
+  const payload = suggestions(1)
+  payload.items[0].poster_url = 'https://invalid.example/tracker'
+  payload.items[0].taste_match = '<img src=x onerror=alert(1)>'
+  payload.presentation = { layout: 'cards', columns: columns('poster_url','title','duration','score','why') }
+  const { frame, globals, requests, wait } = await widget(t, { resource:'recommendations', legacy:payload })
+  await wait('1 recommendation')
+  assert.equal(await frame.locator('.cards .poster-placeholder').count(),1)
+  assert.match(await frame.locator('[data-field=duration]').innerText(), /01:52:00/)
+  await frame.locator('summary').click()
+  assert.match(await frame.locator('details').innerText(), /<img src=x/)
+  payload.presentation.columns = columns('poster_url','title','summary','year','score')
+  await globals({ structuredContent: payload })
+  await frame.locator('[data-field=summary]').waitFor()
+  assert.equal(await frame.locator('[data-field=duration]').count(), 0)
+  assert.equal(await frame.locator('article').count(), 1)
+  assert.deepEqual(requests, [])
+  await globals({isError:true})
+  await wait('usable results')
+  assert.equal(await frame.locator('article').count(), 0)
+})
+
+test('recommendation batches append rows without rebuilding earlier cards', async t => {
+  const app = await widget(t, { resource:'recommendations' })
+  const { frame, ready, deliver, wait } = app
+  await ready()
+  for (const size of [25,50,100,250]) {
+    const data = suggestions(size)
+    data.presentation.columns.push({ field: 'summary' })
+    const start = performance.now()
+    await deliver(data)
+    await wait(size + ' recommendations')
+    const first = performance.now() - start
+    assert.equal(await frame.locator('article').count(), 25)
+    const original = await frame.locator('article').first().elementHandle()
+    const timings = await frame.evaluate(() => {
+      const button = document.querySelector('#content > button')
+      const start = performance.now()
+      for (let batch = 0; batch < 9 && !button.hidden; batch++) button.click()
+      const height = document.body.scrollHeight
+      return { appendAndLayout: performance.now() - start, height }
+    })
+    assert.ok(await original.evaluate(el => el.isConnected))
+    assert.equal(await frame.locator('article').count(), size)
+    assert.equal(await frame.locator('article').last().locator('[data-field=rank] .value').innerText(), String(size))
+    if (process.env.MCP_EVIDENCE) console.log('Fixture', size, 'first batch ms', Math.round(first), 'append ms', timings.appendAndLayout)
+  }
+})
+
 test('ranked movie and series subsets preserve reported order and truncation warnings', async t => {
   const payload = structuredClone(dashboard)
   const group = groups('item', [['Episode A', 15], ['Movie B', 11], ['Movie C', 8]])
