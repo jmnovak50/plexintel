@@ -1110,7 +1110,7 @@ class MCPServerTests(unittest.TestCase):
             self.assertNotIn("session_id", fields)
         serialized_discovery = f"{initialize_result.model_dump()} {tools_result.model_dump()}"
         self.assertNotIn("private-sentinel", serialized_discovery)
-        self.assertNotIn("jason@sheffieldave.com", serialized_discovery)
+        self.assertNotIn("viewer@example.com", serialized_discovery)
         self.assertNotIn("Blade Runner 2049", serialized_discovery)
 
         expected_tools = {
@@ -1553,7 +1553,7 @@ class MCPServerTests(unittest.TestCase):
         token = mcp_server.mcp_auth_context.set(
             MCPAuthContext(
                 auth_method="jwt",
-                email="jason@sheffieldave.com",
+                email="viewer@example.com",
                 plex_username="jmnovak",
                 user_id=7,
                 is_admin=False,
@@ -1570,7 +1570,7 @@ class MCPServerTests(unittest.TestCase):
         token = mcp_server.mcp_auth_context.set(
             MCPAuthContext(
                 auth_method="static",
-                email="jason@sheffieldave.com",
+                email="viewer@example.com",
                 plex_username="jmnovak",
             )
         )
@@ -1585,7 +1585,7 @@ class MCPServerTests(unittest.TestCase):
         token = mcp_server.mcp_auth_context.set(
             MCPAuthContext(
                 auth_method="jwt",
-                email="jason@sheffieldave.com",
+                email="viewer@example.com",
                 plex_username="jmnovak",
                 is_admin=False,
             )
@@ -1656,7 +1656,7 @@ class MCPServerTests(unittest.TestCase):
     def test_mcp_jwt_mode_accepts_valid_token(self):
         jwt_context = MCPAuthContext(
             auth_method="jwt",
-            email="jason@sheffieldave.com",
+            email="viewer@example.com",
             plex_username="jmnovak",
         )
         app = mcp_server.MCPAccessControlApp(mcp_server.mcp_runtime)
@@ -1673,7 +1673,7 @@ class MCPServerTests(unittest.TestCase):
     def test_valid_mapped_jwt_reaches_protected_tool_handler(self):
         jwt_context = MCPAuthContext(
             auth_method="jwt",
-            email="jason@sheffieldave.com",
+            email="viewer@example.com",
             plex_username="jmnovak",
             user_id=7,
         )
@@ -1733,7 +1733,7 @@ class MCPServerTests(unittest.TestCase):
     def test_enrich_auth_context_maps_trusted_email_header(self):
         app = mcp_server.MCPAccessControlApp(mcp_server.mcp_runtime)
         settings = self._enabled_settings()
-        headers = Headers({"x-openwebui-user-email": "jason@sheffieldave.com"})
+        headers = Headers({"x-openwebui-user-email": "viewer@example.com"})
         initial = app._AuthResult(
             response=None,
             context=MCPAuthContext(auth_method="static"),
@@ -1744,13 +1744,13 @@ class MCPServerTests(unittest.TestCase):
             "resolve_context_from_email",
             return_value=MCPAuthContext(
                 auth_method="static",
-                email="jason@sheffieldave.com",
+                email="viewer@example.com",
                 plex_username="jmnovak",
             ),
         ) as mock_resolve:
             result = app._enrich_auth_context(headers=headers, settings=settings, auth_result=initial)
 
-        mock_resolve.assert_called_once_with("jason@sheffieldave.com", "static")
+        mock_resolve.assert_called_once_with("viewer@example.com", "static")
         self.assertEqual(result.context.plex_username, "jmnovak")
 
     def test_enrich_auth_context_ignores_trusted_header_for_jwt(self):
@@ -1761,7 +1761,7 @@ class MCPServerTests(unittest.TestCase):
         )
         with patch.object(mcp_server, "resolve_context_from_email") as resolve:
             result = app._enrich_auth_context(
-                headers=Headers({"x-openwebui-user-email": "jason@sheffieldave.com"}),
+                headers=Headers({"x-openwebui-user-email": "viewer@example.com"}),
                 settings=self._enabled_settings(auth_mode="jwt"),
                 auth_result=initial,
             )

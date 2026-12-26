@@ -66,25 +66,25 @@ class MCPAuthTests(unittest.TestCase):
             return mcp_auth.validate_bearer_token(token, self.oauth_settings)
 
     def test_extract_email_from_claims_prefers_configured_claim(self):
-        claims = {"email": "jason@sheffieldave.com", "preferred_username": "other@example.com"}
+        claims = {"email": "viewer@example.com", "preferred_username": "other@example.com"}
 
         email = mcp_auth.extract_email_from_claims(claims, "email")
 
-        self.assertEqual(email, "jason@sheffieldave.com")
+        self.assertEqual(email, "viewer@example.com")
 
     def test_extract_email_from_claims_falls_back_to_preferred_username(self):
-        claims = {"preferred_username": "jason@sheffieldave.com"}
+        claims = {"preferred_username": "viewer@example.com"}
 
         email = mcp_auth.extract_email_from_claims(claims, "missing")
 
-        self.assertEqual(email, "jason@sheffieldave.com")
+        self.assertEqual(email, "viewer@example.com")
 
     def test_authenticate_bearer_token_maps_email_to_plex_user(self):
-        token = self._encode_token({"email": "jason@sheffieldave.com"})
+        token = self._encode_token({"email": "viewer@example.com"})
         fake_user = {
             "user_id": 7,
             "username": "jmnovak",
-            "plex_email": "jason@sheffieldave.com",
+            "plex_email": "viewer@example.com",
             "is_admin": False,
         }
 
@@ -95,7 +95,7 @@ class MCPAuthTests(unittest.TestCase):
 
         self.assertIsNotNone(context)
         self.assertEqual(context.auth_method, "jwt")
-        self.assertEqual(context.email, "jason@sheffieldave.com")
+        self.assertEqual(context.email, "viewer@example.com")
         self.assertEqual(context.plex_username, "jmnovak")
         self.assertEqual(context.user_id, 7)
 
@@ -211,7 +211,7 @@ class MCPAuthTests(unittest.TestCase):
         token = jwt.encode(
             {
                 "iss": self.issuer,
-                "email": "jason@sheffieldave.com",
+                "email": "viewer@example.com",
                 "exp": int(time.time()) + 3600,
             },
             other_key,
@@ -225,7 +225,7 @@ class MCPAuthTests(unittest.TestCase):
         self.assertIsNone(context)
 
     def test_authenticate_bearer_token_rejects_expired_token(self):
-        token = self._encode_token({"email": "jason@sheffieldave.com"}, expired=True)
+        token = self._encode_token({"email": "viewer@example.com"}, expired=True)
 
         with patch.object(mcp_auth, "_get_signing_key") as mock_signing_key:
             mock_signing_key.return_value.key = self.public_pem
@@ -241,7 +241,7 @@ class MCPAuthTests(unittest.TestCase):
             resource_url="https://plexintel.kabolly.com/mcp",
             required_scopes=("plexintel.read",),
         )
-        token = self._encode_token({"email": "jason@sheffieldave.com", "aud": "wrong-audience"})
+        token = self._encode_token({"email": "viewer@example.com", "aud": "wrong-audience"})
 
         with patch.object(mcp_auth, "_get_signing_key") as mock_signing_key:
             mock_signing_key.return_value.key = self.public_pem
@@ -257,19 +257,19 @@ class MCPAuthTests(unittest.TestCase):
             resource_url="https://plexintel.kabolly.com/mcp",
             required_scopes=("plexintel.read",),
         )
-        token = self._encode_token({"email": "jason@sheffieldave.com"})
+        token = self._encode_token({"email": "viewer@example.com"})
 
         with patch.object(mcp_auth, "_get_signing_key") as mock_signing_key:
             mock_signing_key.return_value.key = self.public_pem
             claims = mcp_auth._decode_jwt(token, settings)
 
-        self.assertEqual(claims["email"], "jason@sheffieldave.com")
+        self.assertEqual(claims["email"], "viewer@example.com")
 
     def test_validate_bearer_token_rejects_issuer_missing_trailing_slash(self):
         token = self._encode_token(
             {
                 "iss": "https://auth.kabolly.com/application/o/plexintel-chatgpt",
-                "email": "jason@sheffieldave.com",
+                "email": "viewer@example.com",
             }
         )
 

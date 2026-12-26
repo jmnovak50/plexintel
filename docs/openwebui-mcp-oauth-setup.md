@@ -16,7 +16,7 @@ That means the practical Open WebUI setup for PlexIntel today is:
 | Key | Your PlexIntel `MCP_API_KEY` |
 | Custom Headers | `{"X-OpenWebUI-User-Email": "{{USER_EMAIL}}"}` |
 
-Open WebUI expands `{{USER_EMAIL}}` to the logged-in user's email on each MCP request. PlexIntel uses that header to resolve `jmnovak` from `jason@sheffieldave.com`.
+Open WebUI expands `{{USER_EMAIL}}` to the logged-in user's email on each MCP request. PlexIntel uses that header to resolve `jmnovak` from `viewer@example.com`.
 
 Requires Open WebUI **v0.9.6+** for MCP custom-header template expansion.
 
@@ -53,7 +53,7 @@ Example mapping:
 ```text
 username | plex_email
 ---------|-------------------------
-jmnovak  | jason@sheffieldave.com
+jmnovak  | viewer@example.com
 ```
 
 ## Why Use Bearer Auth in Open WebUI?
@@ -106,7 +106,7 @@ After setup:
 | Symptom | Likely cause |
 |---------|--------------|
 | `No authenticated Plex user is mapped for this MCP request` | Missing custom header `{"X-OpenWebUI-User-Email": "{{USER_EMAIL}}"}` or Open WebUI version < 0.9.6 |
-| `No Plex user found for jason@sheffieldave.com` | `plex_email` not synced for that Authentik email |
+| `No Plex user found for viewer@example.com` | `plex_email` not synced for that Authentik email |
 | Tool works but asks who you are | MCP auth succeeded as static service token only; header not forwarded |
 | OAuth 2.1 selected in Open WebUI | Use the established Bearer + header configuration unless you intentionally configure a separate Open WebUI OAuth flow |
 | `401 Invalid or expired MCP bearer token` | A JWT-shaped token was sent but failed validation; check issuer URL |
