@@ -1,0 +1,19 @@
+{
+  "rating_key": {"label": "Rating key", "formats": ["integer"]},
+  "poster_url": {"label": "Poster", "formats": ["image"]},
+  "title": {"label": "Title", "formats": ["text", "title_year", "series_title"]},
+  "media_type": {"label": "Media type", "formats": ["text"]},
+  "show_title": {"label": "Show", "formats": ["text"]},
+  "season_number": {"label": "Season", "formats": ["integer", "episode"]},
+  "episode_number": {"label": "Episode", "formats": ["integer", "episode"]},
+  "year": {"label": "Year", "formats": ["integer"]},
+  "summary": {"label": "Summary", "formats": ["long_text", "text"]},
+  "rating": {"label": "Rating", "formats": ["decimal", "percent"]},
+  "duration": {"label": "Runtime", "formats": ["duration", "integer"]},
+  "duration_formatted": {"label": "Runtime", "formats": ["text"]},
+  "genres": {"label": "Genres", "formats": ["list", "text"]},
+  "actors": {"label": "Actors", "formats": ["list", "text"]},
+  "directors": {"label": "Directors", "formats": ["list", "text"]},
+  "added_at": {"label": "Date added", "labels": {"time": "Time added", "datetime": "Date & time added"}, "formats": ["date", "time", "datetime"]},
+  "changed_at": {"label": "Changed", "labels": {"time": "Time changed", "datetime": "Date & time changed"}, "formats": ["date", "time", "datetime"]}
+}

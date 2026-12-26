@@ -40,6 +40,7 @@ from api.services.agent_tool_service import (
     LibraryItem,
     LibrarySearchResponse,
     RecentLibraryAdditionsResponse,
+    RecentLibraryItem,
     WatchHistoryResponse,
     WATCH_HISTORY_DEFAULT_LIMIT,
     WATCH_HISTORY_MAX_LIMIT,
@@ -64,6 +65,7 @@ from api.services.mcp_auth import (
     resolve_context_from_email,
     validate_bearer_token,
 )
+from api.services.mcp_presentation import RecentPresentation
 from api.services.poster_service import (
     build_public_poster_url,
     fetch_poster_image_for_rating_key,
@@ -175,31 +177,28 @@ solely because it has the highest rating.
 """.strip()
 
 RECENT_ADDITIONS_UI_INSTRUCTIONS = (
-    "Choose one presentation for recent additions. For a poster table or cards in an MCP Apps "
-    "host, call get_recent_library_additions, then pass the final items and days to "
-    "render_recent_library_additions once. The widget includes the posters. Do not also call "
-    "poster tools or repeat the table or images in the reply. For a native MCP image feed, "
-    "call get_recent_library_additions_native directly. Use Markdown galleries only for a "
-    "separate Markdown request."
+    "For recent additions in an MCP Apps host, call get_recent_library_additions first with "
+    "the requested filters. Pass its authoritative items and days to render_recent_library_additions "
+    "once per view. Never invent metadata or use external poster searches. Choose presentation.columns "
+    "in the requested order, including poster_url for posters. On follow-ups reuse the records and "
+    "preserve previous columns unless the user removes them. For 'add the time' change added_at to "
+    "datetime. For 'include summaries' add summary. Keep the reply brief. Do not repeat widget rows "
+    "as Markdown, repeat posters outside the widget, call other poster tools or render a second copy. "
+    "For a separate native MCP image feed call get_recent_library_additions_native directly. "
+    "Use Markdown galleries only for a separate Markdown request."
 )
 
 
-class RecentAdditionRenderItem(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+class RecentAdditionRenderItem(RecentLibraryItem):
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     rating_key: int = Field(gt=0, strict=True)
-    title: str
-    media_type: str
-    show_title: Optional[str] = None
-    season_number: Optional[int] = None
-    episode_number: Optional[int] = None
-    year: Optional[int] = None
-    added_at: Optional[datetime] = None
     poster_url: Optional[str] = None
 
 
 class RecentAdditionsRenderResponse(BaseModel):
     items: list[RecentAdditionRenderItem]
+    presentation: RecentPresentation | None = None
     count: int = Field(ge=0)
     days: Optional[int] = Field(default=None, ge=1)
 
@@ -483,6 +482,7 @@ def build_recent_additions_render_result(
     items: list[RecentAdditionRenderItem],
     *,
     days: int | None = None,
+    presentation: RecentPresentation | None = None,
 ) -> CallToolResult:
     rendered_items: list[RecentAdditionRenderItem] = []
     for item in items:
@@ -499,6 +499,7 @@ def build_recent_additions_render_result(
 
     payload = RecentAdditionsRenderResponse(
         items=rendered_items,
+        presentation=presentation,
         count=len(rendered_items),
         days=days,
     )
@@ -513,7 +514,9 @@ def build_recent_additions_render_result(
                 ),
             )
         ],
-        structured_content=payload.model_dump(mode="json"),
+        structured_content=payload.model_dump(
+            mode="json", exclude={"presentation"} if presentation is None else set(),
+        ),
     )
 
 
@@ -1561,7 +1564,9 @@ def _build_mcp_server() -> MCPServer:
             "Use this for questions like 'what was added in the last 7 days?' "
             "or 'show me recent movies or TV shows'. This does not require a user. "
             "For a poster table or cards, pass the final items and days to "
-            "render_recent_library_additions. Use get_poster_image for a single Markdown poster."
+            "render_recent_library_additions with presentation. Use media_type=movie for movies. "
+            "Duration is milliseconds. Timestamp offsets are omitted if unresolved. "
+            "Use get_poster_image for a single Markdown poster."
         ),
         structured_output=True,
     )
@@ -1570,7 +1575,9 @@ def _build_mcp_server() -> MCPServer:
         days: Optional[int] = None,
         limit: int = 50,
     ) -> RecentLibraryAdditionsResponse:
-        return get_recent_library_additions(media_type=media_type, days=days, limit=limit)
+        return get_recent_library_additions(
+            media_type=media_type, days=days, limit=limit, include_offsets=True,
+        )
 
     @tool(
         name="get_recent_library_additions_native",
@@ -1599,11 +1606,13 @@ def _build_mcp_server() -> MCPServer:
     @tool(
         name="render_recent_library_additions",
         description=(
-            "Render finalized recent PlexIntel library additions as a visual poster table or "
-            "responsive card list. Always call get_recent_library_additions first, review or "
-            "filter its records, then pass those items and its days value to this tool once. "
-            "Use for a table with posters beside titles or for cards. The widget displays all "
-            "rows and posters. Do not repeat them in text or call native or Markdown poster tools."
+            "Render finalized recent PlexIntel library additions as a visual poster table or cards. "
+            "Always call get_recent_library_additions first. Reuse its items and days unchanged. "
+            "Omit presentation for the default, or specify columns in order. Use poster_url (image), "
+            "title (text, title_year or series_title), summary (long_text), rating (decimal), "
+            "duration (duration), episode_number (episode), added_at or changed_at (date, time or "
+            "datetime). Use IANA timezone and locale if requested. Keep previous columns on follow-ups. "
+            "Do not repeat rows or posters outside the widget or render twice."
         ),
         meta={
             "ui": {"resourceUri": RECENT_ADDITIONS_WIDGET_URI},
@@ -1615,8 +1624,9 @@ def _build_mcp_server() -> MCPServer:
     def mcp_render_recent_library_additions(
         items: list[RecentAdditionRenderItem],
         days: Annotated[int | None, Field(ge=1)] = None,
+        presentation: RecentPresentation | None = None,
     ) -> Annotated[CallToolResult, RecentAdditionsRenderResponse]:
-        return build_recent_additions_render_result(items, days=days)
+        return build_recent_additions_render_result(items, days=days, presentation=presentation)
 
     @tool(
         name="get_watch_history",
@@ -1696,8 +1706,8 @@ def _build_mcp_server() -> MCPServer:
             },
             "openai/widgetPrefersBorder": True,
             "openai/widgetDescription": (
-                "Shows the selected library additions with posters beside titles, media type, "
-                "year and date added. No additional poster gallery or table is needed."
+                "Shows the requested library fields with optional posters beside titles in a "
+                "table or cards. No additional poster gallery or table is needed."
             ),
             "openai/widgetCSP": {
                 "resource_domains": [RECENT_ADDITIONS_POSTER_ORIGIN],

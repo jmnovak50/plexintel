@@ -6,6 +6,7 @@ import os
 import psycopg2
 from datetime import datetime, timezone
 from typing import List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -424,11 +425,23 @@ def get_agent_library_item(*, rating_key: int) -> LibraryItem:
     )
 
 
+def _library_timestamp(value: datetime | None, zone: ZoneInfo | None) -> datetime | None:
+    """Ingestion stores TO_TIMESTAMP(epoch) in a timestamp without time zone."""
+    if value is None or value.tzinfo is not None or zone is None:
+        return value
+    local = value.replace(tzinfo=zone)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        # A repeated or nonexistent wall time cannot identify a unique instant.
+        return value
+    return local
+
+
 def get_recent_library_additions(
     *,
     media_type: Optional[str] = None,
     days: Optional[int] = None,
     limit: int = 50,
+    include_offsets: bool = False,
 ) -> RecentLibraryAdditionsResponse:
     if days is not None and days < 1:
         raise HTTPException(status_code=400, detail="days must be >= 1")
@@ -450,7 +463,8 @@ def get_recent_library_additions(
             actors,
             directors,
             added_at,
-            changed_at
+            changed_at,
+            current_setting('TimeZone') AS storage_timezone
         FROM library_catalog_v
         WHERE rating_key IS NOT NULL
     """
@@ -475,6 +489,14 @@ def get_recent_library_additions(
             cur.execute(sql, params)
             rows = cur.fetchall()
 
+    zone = None
+    if include_offsets and rows and rows[0].get("storage_timezone"):
+        try:
+            zone = ZoneInfo(rows[0]["storage_timezone"])
+        except (ZoneInfoNotFoundError, ValueError):
+            # A custom PostgreSQL zone need not be an IANA identifier.
+            pass
+
     items = [
         RecentLibraryItem(
             rating_key=row["rating_key"],
@@ -491,8 +513,8 @@ def get_recent_library_additions(
             genres=row.get("genres"),
             actors=row.get("actors"),
             directors=row.get("directors"),
-            added_at=row.get("added_at"),
-            changed_at=row.get("changed_at"),
+            added_at=_library_timestamp(row.get("added_at"), zone),
+            changed_at=_library_timestamp(row.get("changed_at"), zone),
         )
         for row in rows
     ]

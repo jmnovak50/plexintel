@@ -974,6 +974,7 @@ class MCPServerTests(unittest.TestCase):
                 self.assertEqual(response.history, [])
                 self.assertLess(duration, 2.0)
         self.assertEqual(data_access.call_count, 4)
+        data_access.assert_called_with(media_type="movie", days=7, limit=5, include_offsets=True)
 
     def test_no_slash_alias_preserves_scope_headers_raw_path_and_receive(self):
         captured = {}
@@ -1415,6 +1416,46 @@ class MCPServerTests(unittest.TestCase):
             }).json()["result"]
             self.assertFalse(result["isError"])
             self.assertEqual(result["structuredContent"], {"items": [], "count": 0, "days": 7})
+
+    def test_dynamic_widget_wire_contract(self):
+        record = dict(
+            rating_key=91, media_type="movie", title="Fixture", year=2026,
+            actors="A, B", directors="C", genres="Comedy", rating=7.25,
+            duration=5430000, duration_formatted="01:30:30", summary="<script>text</script>",
+            added_at="2026-12-25T19:40:00.123456-06:00", changed_at=None,
+        )
+        columns = [{"field": key} for key in ("poster_url", "title", "rating", "summary")]
+        columns.append({"field": "added_at", "format": "datetime", "timezone": "America/Chicago"})
+        args = {"items": [record], "days": 7, "presentation": {
+            "columns": columns, "sort": {"field": "rating", "direction": "desc"},
+        }}
+
+        def call():
+            response = anyio.run(self._raw_rpc, "tools/call", {
+                "name": "render_recent_library_additions", "arguments": args,
+            })
+            self.assertEqual(response.status_code, 200)
+            return response.json()["result"]
+
+        with (
+            patch.object(mcp_server, "get_mcp_runtime_settings", return_value=self._enabled_settings()),
+            patch.object(mcp_server, "build_public_poster_url", return_value="https://plexintel.kabolly.com/api/posters/91?w=180"),
+            patch.object(mcp_server, "get_recent_library_additions") as retrieval,
+        ):
+            result = call()
+            self.assertFalse(result["isError"])
+            self.assertEqual([c["type"] for c in result["content"]], ["text"])
+            data = result["structuredContent"]
+            self.assertEqual([c["field"] for c in data["presentation"]["columns"]], [c["field"] for c in columns])
+            self.assertEqual(data["presentation"]["sort"]["direction"], "desc")
+            for field, value in record.items():
+                self.assertEqual(data["items"][0][field], value)
+            self.assertTrue(data["items"][0]["poster_url"].endswith("/91?w=180"))
+            columns[0]["field"] = "forbidden"
+            rejected = call()
+            self.assertTrue(rejected["isError"])
+            self.assertNotIn("structuredContent", rejected)
+            retrieval.assert_not_called()
 
     def test_unauthenticated_calls_to_every_tool_return_native_oauth_error_without_data_access(self):
         protected_functions = (

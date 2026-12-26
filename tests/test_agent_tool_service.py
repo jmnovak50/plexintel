@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import os
 import unittest
+from contextlib import closing
 from datetime import datetime
 from unittest.mock import patch
 
+import psycopg2
 from fastapi import HTTPException
+from psycopg2.extensions import parse_dsn
+from psycopg2.extras import RealDictCursor
 
 from api.services import agent_tool_service
 
@@ -252,6 +257,52 @@ class AgentToolServiceTests(unittest.TestCase):
                 agent_tool_service.get_agent_library_item(rating_key=404)
 
         self.assertEqual(raised.exception.status_code, 404)
+
+    @unittest.skipUnless(os.getenv("PLEXINTEL_STATS_TEST_DSN"), "Requires isolated PostgreSQL")
+    def test_recent_movies_ingestion_clock_and_filter(self):
+        dsn = os.environ["PLEXINTEL_STATS_TEST_DSN"]
+        self.assertTrue(parse_dsn(dsn)["host"].startswith("/tmp/plexintel-stats-pg"))
+        with closing(psycopg2.connect(dsn, cursor_factory=RealDictCursor)) as conn:
+            with conn.cursor() as q:
+                q.execute("SET TIME ZONE 'America/Chicago'")
+                q.execute("""
+                    CREATE TEMP TABLE library_catalog_v AS
+                    SELECT rating_key, media_type, 'Fixture'::text title, NULL::text show_title,
+                      NULL::text summary, NULL::int season_number, NULL::int episode_number,
+                      NULL::text rating, NULL::int AS year, 65000 duration, NULL::text genres,
+                      NULL::text actors, NULL::text directors, wall added_at, wall changed_at
+                    FROM (SELECT k rating_key, kind media_type,
+                         TO_TIMESTAMP(EXTRACT(EPOCH FROM instant))::timestamp AS wall
+                         FROM (VALUES
+                         (1,'movie','2026-03-08 07:59:59.123456Z'::timestamptz),
+                         (2,'movie','2026-03-08 08:00Z'), (3,'movie','2026-11-01 06:30Z'),
+                         (4,'movie','2026-11-01 07:30Z'), (5,'episode','2026-12-25 08:00Z')
+                         ) x(k,kind,instant)) fixture
+                """)
+            with patch.object(agent_tool_service, "connect_db", return_value=conn):
+                rows = agent_tool_service.get_recent_library_additions(
+                    media_type="movie", include_offsets=True,
+                ).items
+                legacy = agent_tool_service.get_recent_library_additions(media_type="movie").items
+            self.assertEqual([r.rating_key for r in rows], [4, 3, 2, 1])
+            self.assertEqual(rows[-1].added_at.isoformat(), "2026-03-08T01:59:59.123456-06:00")
+            self.assertEqual(rows[-2].changed_at.isoformat(), "2026-03-08T03:00:00-05:00")
+            self.assertEqual(rows[0].added_at, rows[1].added_at)
+            self.assertIsNone(rows[0].added_at.tzinfo)
+            self.assertIsNone(legacy[-1].added_at.tzinfo)
+            self.assertEqual(rows[-1].duration_formatted, "00:01:05")
+            with conn.cursor() as q:
+                q.execute("SET TIME ZONE 'Asia/Kolkata'")
+                q.execute("""
+                    UPDATE library_catalog_v
+                    SET added_at = TO_TIMESTAMP(EXTRACT(EPOCH FROM '2026-12-25 08:00Z'::timestamptz))
+                    WHERE rating_key = 5
+                """)
+            with patch.object(agent_tool_service, "connect_db", return_value=conn):
+                local = agent_tool_service.get_recent_library_additions(
+                    media_type="episode", include_offsets=True,
+                )
+            self.assertEqual(local.items[0].added_at.isoformat(), "2026-12-25T13:30:00+05:30")
 
     def test_get_recent_library_additions_maps_rows(self):
         conn = FakeConnection(

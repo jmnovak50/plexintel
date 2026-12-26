@@ -67,6 +67,10 @@ export async function connectView<T>(view: View<T>) {
     { autoResize: false, webMcpBridge: false })
   const listeners = new AbortController()
   const { signal } = listeners
+  // The SDK disconnects its ResizeObserver on teardown, but an animation
+  // frame queued earlier can still try to notify a closed transport.
+  const sendSizeChanged = app.sendSizeChanged.bind(app)
+  app.sendSizeChanged = params => signal.aborted ? Promise.resolve() : sendSizeChanged(params)
   let stopResize: (() => void) | undefined
   let last: string | undefined
   const status = (message: string) => {

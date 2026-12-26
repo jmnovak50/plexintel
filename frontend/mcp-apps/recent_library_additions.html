@@ -54,7 +54,7 @@
     .items {
       border: 1px solid var(--border);
       border-radius: 10px;
-      overflow: hidden;
+      overflow-x: auto;
     }
 
     .header,
@@ -87,7 +87,7 @@
 
     .title-cell {
       display: grid;
-      grid-template-columns: 78px minmax(0, 1fr);
+      grid-template-columns: var(--poster, 78px) minmax(0, 1fr);
       gap: 12px;
       align-items: center;
       min-width: 0;
@@ -95,7 +95,8 @@
 
     .poster-frame {
       position: relative;
-      width: 78px;
+      width: var(--poster, 78px);
+      max-width: 100%;
       aspect-ratio: 2 / 3;
       overflow: hidden;
       border-radius: 6px;
@@ -115,7 +116,7 @@
       width: 100%;
       height: 100%;
       place-items: center;
-      padding: 7px;
+      padding: 4px;
       color: var(--muted);
       font-size: 11px;
       line-height: 1.2;
@@ -166,14 +167,51 @@
       text-align: center;
     }
 
+    .summary > div, .header > div, .cell {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    #subtitle { color: var(--muted); margin-top: 4px; }
+    .summary > div:first-child { flex: 1; }
+    #window-summary { max-width: 48%; }
+    .nowrap { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .long-text:not(.nowrap) { white-space: pre-wrap; }
+    .items[data-poster-size="small"], .cell[data-size="small"] { --poster: 56px; }
+    .items[data-poster-size="large"], .cell[data-size="large"] { --poster: 108px; }
+    .cell[data-size="medium"] { --poster: 78px; }
+    .title-cell:has(.title-wrap:only-child) { grid-template-columns: minmax(0, 1fr); }
+    .cell .poster-frame { display: inline-block; vertical-align: middle; }
+    .configured .cell[data-field="title"] .value { font-weight: 700; }
+    .configured :is(.header, .item) {
+      grid-template-columns: var(--columns);
+      min-width: var(--row-width);
+    }
+    .standard.scroll :is(.header, .item) { min-width: 666px; }
+
+    .items.cards { border: 0; }
+    .cards .header { display: none; }
+    .cards .label { display: block; }
+    .items.cards .item {
+      min-width: 0;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+      gap: 12px;
+      margin-bottom: 10px;
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+    }
+    .cards .cell:has(.long-text), .cards .title-cell { grid-column: 1 / -1; }
+
     @media (max-width: 660px) {
       main { padding: 10px; }
       .summary { align-items: flex-start; }
-      .header { display: none; }
-      .items { border: 0; border-radius: 0; overflow: visible; }
-
-      .item {
-        grid-template-columns: minmax(0, 1fr) minmax(68px, auto);
+      #window-summary { max-width: 52%; }
+      .items:not(.scroll) .header { display: none; }
+      .items:not(.scroll) { border: 0; border-radius: 0; overflow: visible; }
+      .items:not(.scroll) .item {
+        min-width: 0;
+        grid-template-columns: minmax(0, 1fr);
         gap: 8px 14px;
         margin-bottom: 10px;
         padding: 11px;
@@ -181,12 +219,20 @@
         border-radius: 10px;
         background: var(--surface);
       }
+      .standard:not(.scroll) .item { grid-template-columns: minmax(0, 1fr) minmax(68px, auto); }
+      .items:not(.scroll) .title-cell { grid-column: 1 / -1; }
+      .items:not(.scroll)[data-poster-size="medium"] { --poster: 72px; }
+      .items:not(.scroll) .label { display: block; }
 
-      .item:last-child { border-bottom: 1px solid var(--border); }
-      .title-cell { grid-column: 1 / -1; grid-template-columns: 72px minmax(0, 1fr); }
-      .poster-frame { width: 72px; }
-      .label { display: block; }
-      .cell-added { text-align: right; }
+      /* Keep leading artwork beside a title without reordering custom fields. */
+      .configured:not(.scroll) .item:has(> [data-field="poster_url"]:first-child + [data-field="title"]) {
+        grid-template-columns: auto minmax(0, 1fr);
+        align-items: start;
+      }
+      .configured:not(.scroll) .item > .cell:nth-child(n+3) { grid-column: 1 / -1; }
+      .configured:not(.scroll) .cell[data-field="poster_url"] { max-width: 112px; }
+      .configured:not(.scroll) .cell[data-field="title"] .value { font-size: 16px; }
+      .items:not(.scroll) .cell-added { text-align: right; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -197,7 +243,10 @@
 <body>
   <main>
     <div class="summary">
-      <h1>Recent additions</h1>
+      <div>
+        <h1>Recent additions</h1>
+        <div id="subtitle" hidden></div>
+      </div>
       <div id="window-summary" aria-live="polite">Waiting for library additions…</div>
     </div>
     <div id="items" class="items" role="table" aria-label="Recent PlexIntel library additions"></div>

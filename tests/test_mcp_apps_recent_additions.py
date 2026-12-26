@@ -9,6 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
 from api.services import mcp_server
+from api.services.agent_tool_service import RecentLibraryItem
 from api.services.mcp_auth import MCPAuthContext
 
 
@@ -87,9 +88,46 @@ class RecentAdditionsMCPAppsTests(unittest.TestCase):
         self.assertEqual(item_schema["properties"]["rating_key"]["exclusiveMinimum"], 0)
         self.assertEqual(
             set(tool.output_schema["properties"]),
-            {"items", "count", "days"},
+            {"items", "count", "days", "presentation"},
         )
         self.assertEqual(tool.output_schema["required"], ["items", "count"])
+
+    def test_manifest_matches_query_and_both_schemas(self):
+        tools, _, _ = anyio.run(self._discover)
+        tool = next(t for t in tools if t.name == "render_recent_library_additions")
+        fields = set(RecentLibraryItem.model_fields) | {"poster_url"}
+        self.assertEqual(set(mcp_server.RecentPresentation.registry), fields)
+        for schema in (tool.input_schema, tool.output_schema):
+            self.assertIn("presentation", schema["properties"])
+            self.assertEqual(set(schema["$defs"]["RecentField"]["enum"]), fields)
+            self.assertEqual(set(schema["$defs"]["RecentAdditionRenderItem"]["properties"]), fields)
+        for field, definition in mcp_server.RecentPresentation.registry.items():
+            for fmt in definition["formats"]:
+                mcp_server.RecentPresentation(columns=[{"field": field, "format": fmt}])
+
+    def test_unsupported_or_unsafe_configuration_is_rejected(self):
+        invalid = [
+            {"layout": "html"}, {"columns": []}, {"script": "alert(1)"},
+            {"sort": {"field": "private"}}, {"sort": {"field": "title", "direction": "random"}},
+            {"locale": "<img>"}, {"timezone": "../etc/passwd"}, {"timezone": "Fake/Zone"},
+            {"show_posters": "false"}, {"title": "x" * 101}, {"poster_size": "500px"},
+            {"columns": [{"field": "title"}] * 2},
+            {"columns": [{"field": "poster_url"}], "show_posters": False},
+        ]
+        for column in [
+            {"field": "__proto__"}, {"field": "title", "format": "image"},
+            {"field": "poster_url", "format": "text"}, {"field": "title", "style": "color:red"},
+            {"field": "rating", "precision": 7}, {"field": "rating", "precision": True},
+            {"field": "summary", "timezone": "UTC"}, {"field": "summary", "truncate": 0},
+            {"field": "actors", "wrap": 1}, {"field": "year", "precision": 1},
+        ]:
+            invalid.append({"columns": [column]})
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                mcp_server.RecentPresentation.model_validate(value)
+        for timestamp in ("bad date", "2026-02-31T10:00:00"):
+            with self.assertRaises(ValidationError):
+                _item(added_at=timestamp)
 
     def test_render_item_input_validation_rejects_invalid_rating_keys(self):
         for invalid_rating_key in (0, -1, True, "37921"):

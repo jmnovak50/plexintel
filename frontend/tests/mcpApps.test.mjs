@@ -25,7 +25,7 @@ after(async () => { await browser?.close() })
 
 // Run the exact packaged resource as opaque srcdoc. All requests are intercepted,
 // including the canonical HTTPS URLs. No real user data, server, cookies or DNS.
-async function widget(t, { legacy, official = false } = {}) {
+async function widget(t, { legacy, official = false, payload = result, deferResize = false } = {}) {
   const page = await browser.newPage()
   const requests = [], errors = []
   page.setDefaultTimeout(12000)
@@ -57,7 +57,7 @@ async function widget(t, { legacy, official = false } = {}) {
         }` }, write: false, bundle: true, platform: 'browser' })
     await page.addScriptTag({ content: bundle.outputFiles[0].text })
   }
-  await page.evaluate(async ({ html, csp, legacy, result }) => {
+  await page.evaluate(async ({ html, csp, legacy, result, deferResize }) => {
     const iframe = document.querySelector('iframe')
     window.messages = []
     window.send = message => iframe.contentWindow.postMessage({ jsonrpc: '2.0', ...message }, '*')
@@ -66,8 +66,10 @@ async function widget(t, { legacy, official = false } = {}) {
     })
     if (window.start) await window.start(iframe.contentWindow, result)
     const prelude = legacy ? '<script>window.openai={toolOutput:' + JSON.stringify(legacy) + '}</script>' : ''
-    iframe.srcdoc = `<meta http-equiv="Content-Security-Policy" content="${csp}">` + prelude + html
-  }, { html, csp, legacy, result })
+    const defer = deferResize
+      ? '<script>window.framesPending=[];window.requestAnimationFrame=f=>framesPending.push(f)</script>' : ''
+    iframe.srcdoc = `<meta http-equiv="Content-Security-Policy" content="${csp}">` + defer + prelude + html
+  }, { html, csp, legacy, result: payload, deferResize })
   await page.waitForFunction(() => messages.some(m => m.method === 'ui/initialize'))
   const frame = page.frames()[1]
   const init = await page.evaluate(() => messages[0])
@@ -234,4 +236,188 @@ test('teardown acknowledges the host and releases both delivery paths', async t 
   await deliver(result)
   await page.waitForTimeout(100)
   assert.equal(await frame.locator('article').count(), 0)
+})
+
+const columns = (...fields) => fields.map(field => typeof field === 'string' ? { field } : field)
+const values = (frame, row = 0) => frame.locator('article').nth(row).locator('.value').allTextContents()
+const visibleFields = frame => frame.locator('article').first().locator('[role=cell]')
+  .evaluateAll(cells => cells.map(c => c.dataset.field))
+const compact = s => s.replace(/\s+/gu, ' ')
+const detailed = {
+  ...movie, rating: 7.25, summary: 'Very long text. '.repeat(160) + 'x'.repeat(240),
+  actors: 'A, B', genres: 'Adventure, Drama', directors: 'C, D',
+  duration: 5430000, duration_formatted: '01:30:30',
+  added_at: '2026-12-26T01:40:00.123456Z', changed_at: null,
+}
+async function resize({ page, frame }, width) {
+  await page.locator('iframe').evaluate((el, width) => el.width = width, width)
+  await frame.waitForFunction(w => innerWidth === w, width)
+  assert.equal(await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+}
+
+test('official SDK renders ordered poster, title, rating, long summary and localized date with no extras', async t => {
+  const presentation = {
+    title: 'December films', subtitle: 'Library selection', locale: 'en-US',
+    columns: columns({ field: 'poster_url', size: 'small' }, 'title',
+      { field: 'rating', align: 'right', precision: 1 }, 'summary',
+      { field: 'added_at', label: 'Date & Time Added', format: 'datetime', timezone: 'America/Chicago' }),
+  }
+  const app = await widget(t, { official: true, payload: { items: [detailed], presentation } })
+  const { frame, wait, requests } = app
+  await wait('1 item')
+  assert.equal(await frame.locator('h1').innerText(), presentation.title)
+  assert.equal(await frame.locator('#subtitle').innerText(), presentation.subtitle)
+  assert.deepEqual(await frame.getByRole('columnheader').allTextContents(),
+    ['Poster', 'Title', 'Rating', 'Summary', 'Date & Time Added'])
+  const image = frame.locator('article > :first-child img')
+  await image.evaluate(img => img.decode())
+  assert.equal((await image.boundingBox()).width, 54)
+  assert.deepEqual(requests, [poster(42)])
+  assert.equal(await frame.locator('[data-field=rating]').evaluate(e => getComputedStyle(e).textAlign), 'right')
+  assert.deepEqual((await values(frame)).map(compact), [movie.title, '7.3', detailed.summary, 'Dec 25, 2026, 7:40 PM'])
+  for (const width of [950, 661, 660, 375, 320]) {
+    await resize(app, width)
+    assert.deepEqual(await visibleFields(frame), presentation.columns.map(c => c.field))
+    assert.equal(await frame.locator('.header').isVisible(), width > 660)
+    assert.equal(await frame.locator('.long-text').evaluate(el => el.scrollWidth <= el.clientWidth), true)
+  }
+})
+
+test('follow-up adds summary and time without duplicate rows or stale columns across delivery paths', async t => {
+  const first = { items: [detailed], presentation: { columns: columns('poster_url', 'title') } }
+  const app = await widget(t, { legacy: first })
+  const { frame, wait, ready, deliver, globals } = app
+  await wait('1 item')
+  await resize(app, 360)
+  assert.deepEqual(await visibleFields(frame), ['poster_url', 'title'])
+  await frame.evaluate(() => { window.original = document.querySelector('article') })
+  await ready()
+  const next = { items: first.items, presentation: { timezone: 'America/Chicago',
+    columns: columns('poster_url', 'title', 'summary', { field: 'added_at', format: 'datetime' }) } }
+  await deliver(next)
+  await frame.locator('.long-text').waitFor()
+  await globals({ structuredContent: next })
+  assert.deepEqual(await visibleFields(frame), ['poster_url', 'title', 'summary', 'added_at'])
+  assert.equal(await frame.locator('article').count(), 1)
+  assert.equal(await frame.locator('img').count(), 1)
+  assert.equal(await frame.evaluate(() => document.querySelector('article') === window.original), true)
+  assert.equal(compact((await values(frame))[2]), 'Dec 25, 2026, 7:40 PM')
+  await globals({ items: [detailed], presentation: { columns: columns('poster_url', 'title', 'summary') } })
+  assert.deepEqual(await visibleFields(frame), ['poster_url', 'title', 'summary'])
+})
+
+test('movie runtime, precision, bounded text, lists, labels and composites in cards', async t => {
+  const { frame, ready, deliver, wait } = await widget(t)
+  await ready()
+  await deliver({ items: [detailed], presentation: { columns: columns('poster_url', 'rating', 'duration', 'added_at') } })
+  await wait('1 item')
+  assert.deepEqual(await visibleFields(frame), ['poster_url', 'rating', 'duration', 'added_at'])
+  assert.deepEqual(await values(frame), ['7.3', '01:30:30', 'Dec 26, 2026'])
+  await deliver({ items: [{ ...detailed, rating: 0.875 }], presentation: {
+    layout: 'cards', title: 'Details', columns: columns(
+      { field: 'title', format: 'title_year' }, 'actors', 'directors', 'genres',
+      { field: 'summary', wrap: false, truncate: 4 }, { field: 'rating', format: 'percent', precision: 1 },
+      'duration_formatted', 'rating_key') } })
+  await frame.locator('.cards').waitFor()
+  assert.deepEqual(await values(frame), [movie.title + ' (2026)', 'A · B', 'C · D', 'Adventure · Drama',
+    'Very…', '87.5%', '01:30:30', '42'])
+  assert.equal(await frame.locator('.nowrap').getAttribute('title'), detailed.summary)
+  assert.equal(await frame.locator('.header').isVisible(), false)
+  assert.equal(await frame.locator('img').count(), 0)
+  assert.equal(await frame.locator('.label').first().isVisible(), true)
+})
+
+test('timestamp formats, DST transitions, unknown wall time, nulls and malformed dates', async t => {
+  const { frame, ready, wait, deliver, requests } = await widget(t)
+  await ready()
+  const timestamps = ['2026-03-08T07:59:00Z', '2026-03-08T08:00:00Z', '2026-11-01T01:30:00',
+    '2026-02-31T01:22:34Z', 'bad', null]
+  await deliver({ items: timestamps.map((added_at, i) => ({ ...movie, rating_key: i + 1, added_at })),
+    presentation: { timezone: 'America/Chicago', columns: columns(
+      { field: 'added_at', format: 'time' }, { field: 'added_at', format: 'date', locale: 'en-GB' },
+      'changed_at', 'summary', 'rating', 'duration') } })
+  await wait('6 items')
+  assert.deepEqual((await values(frame)).map(compact), ['1:59 AM', '8 Mar 2026', '—', '—', '—', '—'])
+  assert.equal(compact((await values(frame, 1))[0]), '3:00 AM')
+  assert.equal(compact((await values(frame, 2))[0]), '1:30 AM (local, offset unknown)')
+  for (const i of [3, 4, 5]) assert.deepEqual(await values(frame, i), Array(6).fill('—'))
+  assert.deepEqual(requests, [])
+})
+
+test('sorts stably with nulls last, respects fractional seconds and keeps episode identities', async t => {
+  const app = await widget(t)
+  const { frame, ready, wait, deliver, globals } = app
+  const items = [null, 3, 3, 9].map((rating, i) => ({ ...episode, rating, rating_key: 43 + i,
+    episode_number: i + 1, added_at: '2026-12-24T10:04:32.00000' + i + 'Z' }))
+  const presentation = { sort: { field: 'rating', direction: 'desc' }, columns: columns(
+    'poster_url', { field: 'title', format: 'series_title' }, { field: 'episode_number', format: 'episode' }, 'rating') }
+  const keys = () => frame.locator('article').evaluateAll(rows => rows.map(r => r.dataset.key))
+  await ready()
+  await deliver({ items, presentation })
+  await wait('4 items')
+  assert.deepEqual(await keys(), ['46', '44', '45', '43'])
+  assert.deepEqual(await values(frame), ['Show · Pilot', 'S01E04', '9.0'])
+  await resize(app, 375)
+  assert.equal(await frame.locator('.poster-placeholder').count(), 4)
+  await globals({ items, presentation: { ...presentation, sort: { field: 'added_at' } } })
+  assert.deepEqual(await keys(), ['43', '44', '45', '46'])
+  await globals({ items: [], presentation })
+  assert.equal(await frame.locator('article').count(), 0)
+  assert.equal(await frame.locator('.empty').isVisible(), true)
+})
+
+test('wide selections scroll inside the widget and default poster controls also work', async t => {
+  const app = await widget(t)
+  const { frame, ready, deliver, wait, globals, page } = app
+  await ready()
+  await page.emulateMedia({ colorScheme: 'dark' })
+  const manifest = JSON.parse(await readFile(new URL('../../api/resources/recent_addition_fields.json', import.meta.url)))
+  await deliver({ items: [detailed], presentation: { responsive: 'scroll', columns: columns(...Object.keys(manifest)) } })
+  await wait('1 item')
+  for (const width of [950, 375]) {
+    await resize(app, width)
+    assert.equal(await frame.locator('#items').evaluate(n => n.scrollWidth > n.clientWidth), true)
+    assert.deepEqual(await visibleFields(frame), Object.keys(manifest))
+    assert.equal(await frame.locator('.header').isVisible(), true)
+  }
+  await globals({ items: [detailed], presentation: { show_posters: false } })
+  assert.equal(await frame.locator('img').count(), 0)
+  await globals({ items: [detailed], presentation: { poster_size: 'large' } })
+  assert.equal((await frame.locator('.poster-frame').boundingBox()).width, 108)
+})
+
+test('malicious values are inert and unsupported specs never start a request', async t => {
+  const { ready, deliver, frame, wait, globals, requests } = await widget(t)
+  await ready()
+  for (const bad of [{ html: '<script>' }, { timezone: 'Invalid/zone' }, { locale: '!!!' },
+    { columns: columns('__proto__') }, { columns: columns({ field: 'title', format: 'image' }) },
+    { columns: columns({ field: 'summary', size: 'url(https://invalid)' }) }]) {
+    await globals({ items: [movie], presentation: bad })
+    await wait('usable results')
+    assert.equal(await frame.locator('article').count(), 0)
+  }
+  const attack = '<img src="https://attacker.invalid" onerror="alert(1)">'
+  await deliver({ items: [{ ...movie, title: attack, summary: attack, poster_url: 'javascript:alert(1)' }],
+    presentation: { title: attack, subtitle: attack, columns: columns('poster_url', { field: 'summary', label: attack }) } })
+  await wait('1 item')
+  for (const selector of ['h1', '#subtitle', '.value', '.header > :last-child']) {
+    assert.equal(await frame.locator(selector).textContent(), attack)
+  }
+  assert.equal(await frame.locator('img').count(), 0)
+  assert.deepEqual(requests, [])
+})
+
+
+test('teardown cancels a pending SDK size notification even after the frame callback was queued', async t => {
+  const { page, frame, ready, send } = await widget(t, { deferResize: true })
+  await ready()
+  assert.ok(await frame.evaluate(() => framesPending.length > 0))
+  await send({ method: 'ui/resource-teardown', id: 'stop', params: {} })
+  await page.waitForFunction(() => messages.some(m => m.id === 'stop' && m.result))
+  await frame.evaluate(async () => {
+    await new Promise(resolve => setTimeout(resolve, 30))
+    framesPending.splice(0).forEach(fn => fn(performance.now()))
+    await new Promise(resolve => setTimeout(resolve, 30))
+  })
+  assert.equal(await page.evaluate(() => messages.some(m => m.method === 'ui/notifications/size-changed')), false)
 })
