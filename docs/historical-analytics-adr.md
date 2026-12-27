@@ -19,7 +19,7 @@ in this application database. Tracearr storage is outside this design.
   scheduler and prediction joins. The username-based import discards external
   IDs. One new column cannot represent several servers, removed accounts, merges
   or disputed links. Use an optional, audited relationship table keyed by
-  server and account. Reconcile separately after user and session imports.
+  server and account. Reconcile separately after ordinary user synchronization.
   A failed identity refresh must never fail a predictive run.
 * Tracearr public v2 filters segment starts before it groups qualifying resume
   chains. A wider query can have an earlier start, different qualifying status,
@@ -111,8 +111,12 @@ Use the successful daily sync as a trigger for a separately gated maintenance
 task, outside the predictive pipeline. Database checkpoints suppress duplicate
 refreshes and bound retry attempts. The independent playback timer is not
 installed on the inspected Acorn host. It is not a reliable trigger here.
-Only existing corroborating memberships may be used. A newly discovered
-account without that evidence remains unresolved even if its name matches.
+Corroborate new accounts through the owned Plex machine and accepted
+sharing directory, active Tautulli account and Tracearr server account.
+The synchronized local row supplies a label only after independent ID
+agreement. Playback membership backfill is unnecessary. The owner alias
+requires separate global ID verification. An independently verified
+server account grants no personal or authentication rights.
 The PlexIntel operator owns membership freshness checks and recovery.
 After a failed refresh, retry on eligible ticks at least 15 minutes apart,
 up to three attempts per run. Then inspect the checkpoint, correct the

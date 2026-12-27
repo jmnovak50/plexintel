@@ -212,12 +212,19 @@ replacement and the total request allowance across processes.
 Automatic checks require standard delivery after a successful MCP Apps
 handshake and a negotiated `serverTools` host capability. The
 [MCP Apps SDK](https://apps.extensions.modelcontextprotocol.io/api/classes/app.App.html)
-uses `callServerTool` with a 15-second timeout. The descriptor permits both
+uses `callServerTool` with a 125-second timeout inside the overall deadline.
+[Open WebUI 0.14.3](https://github.com/open-webui/open-webui/blob/v0.14.3/src/lib/components/chat/Messages/MCPApp.svelte)
+asks for approval for each call with a 120-second cap. Its
+[app RPC](https://github.com/open-webui/open-webui/blob/v0.14.3/backend/open_webui/routers/tools.py)
+requires the signed-in session, valid binding and visible tool, with a
+60-second RPC cap. Keep the iframe open. Check now advances the next
+check within the same budget. Only confirm a matching query with
+`prepared_only=true`. Declining stops checks. The descriptor permits both
 model and app visibility and advertises
 [OpenAI widget access](https://developers.openai.com/plugins/reference).
 These flags cannot establish host support. Checks never overlap. Wait five seconds
-for the first two and ten thereafter, up to 40 checks or 390 seconds before
-starting another. A suspended tab checks the deadline on waking. Display
+for the first two and ten thereafter, up to 40 checks or 390 seconds including
+any wait for host approval. A suspended tab checks the deadline on waking. Display
 completed check counts only. A repeated pending notification cannot reset
 the same active check. Replacement, cancellation, teardown, page exit, a
 denial or Stop checking ends the local loop. A failure clears prior private
@@ -245,9 +252,13 @@ A missing table with resolution explicitly enabled causes a closed failure.
 
 The owner alias 1 is valid only on the bound server with a corroborated
 global account and administrator record. Other accounts require the exact
-external Plex ID in Tautulli and unambiguous source IDs from existing local
-watch-session memberships. Current roster name agreement is a consistency
-check. Emails and names alone cannot create a link. A rename with continuity
+external Plex ID in Tautulli, a current accepted Plex share for the
+same machine and a matching Tracearr account. The owner token must
+independently confirm its global ID and ownership of the configured
+machine. Only retain the synchronized local row as a display reference
+when username and friendly label both agree with that exact roster entry.
+A digest of the two fields in protected provenance suppresses intervening
+changes until the next verified refresh. Emails and names alone cannot create a link. A rename with continuity
 of the same local key and stable evidence keeps the relationship. New local
 keys, competing claims, removal, reassignment, merges and conflicting global
 IDs require quarantine or review. A second server has a distinct namespace.
@@ -269,31 +280,56 @@ required at request time. Unresolved viewers receive report-local numbers.
 No inferred relationship changes login, roles, recommendation ownership or
 personal reporting.
 
-Only on an isolated fixture or separately approved deployment, use the
-configured application database in the protected operator environment.
+### Restricted installation
+
+In a private database operator session, verify a restorable backup and
+the target first. Use one transaction with short lock and statement
+timeouts. Provision a dedicated NOLOGIN `plexintel_viewer_owner` and
+separate `plexintel_viewer_reader` and `plexintel_viewer_writer` LOGIN
+roles without memberships, role administration, database creation,
+replication, RLS bypass or superuser. Generate private SCRAM credentials
+without printing them. Use protected owner-only files named after the
+two logins with a `.key` suffix next to the configured Tracearr key.
+Use TLS for remote database connections.
+
+Grant the owner CREATE on the target database and REFERENCES(user_id)
+on public.users only inside the transaction. SET LOCAL ROLE to that owner
+for `001_viewers.sql`, reset the role, revoke both temporary grants and
+apply `002_access.sql`. Verify effective permissions including inherited
+and PUBLIC access before committing. Never grant membership to the app.
+Only the reader can resolve local label references. The writer reads
+daily checkpoint fields, maintains links and refresh state and appends
+transitions. Verify that neither login can alter audit rows. Retire by
+disabling refresh and resolution, disabling the two dedicated logins,
+retaining backups and running rollback.sql as the restricted owner.
+Retirement preserves data. Do not reapply over a retired schema.
+
+Existing application access to configuration, Plex owner credentials
+and actor authorization is separate. A superuser connection can defeat
+any table ACL or trigger. Protect that process and its backups accordingly.
+A separate future migration should inventory actual runtime SQL, separate
+startup DDL from routine operations, test non-owner roles per workload,
+verify grants and rollback, then rotate and remove privileged app access.
+
+Preview and manual recovery in the protected application environment
+after the ordinary user sync use these commands.
 
 ```sh
-psql -X -v ON_ERROR_STOP=1 -1 -f api/db/migrations/optional/historical/001_viewers.sql
 plexenv/bin/python -B -m scripts.reconcile_viewers
-# After checking the preview, apply only if authorized.
+# Apply independently only after reviewing the preview.
 plexenv/bin/python -B -m scripts.reconcile_viewers --apply
 ```
 
-Confirm psql uses the same database as the application first. The migration
-is outside startup discovery. The preview reads only and prints counts.
-Run after existing user and session synchronization. Keep
-`PLEXINTEL_VIEWER_SYNC_ENABLED` unset or false until separately authorized.
-No timer, new service, configuration or production schedule is installed.
+Keep `PLEXINTEL_VIEWER_SYNC_ENABLED` unset or false until a successful
+independent refresh, label, authorization and recovery checks.
 
 When explicitly enabled, the existing scheduler launches an independent
 task following a successful or already-completed slot. It selects only the
 latest successful scheduled daily run completed within 36 hours. It never
 starts a pipeline or changes its outcome. The refresh task checks its
-checkpoint before fetching a directory or reading session evidence.
-Read only membership keys, usernames and current identity fields. Use
-indexed watch ID lookups to confirm session links. Existing membership
-pairs must be rechecked for changes or conflicts. No title, duration,
-prediction, Tracearr history or historical backfill is needed.
+checkpoint before fetching directories. Reconciliation reads current
+accounts, accepted Plex shares and synchronized labels. It never scans
+playback sessions or Tracearr history.
 
 Check the protected operational checkpoint in the application database.
 
@@ -309,17 +345,12 @@ configuration, migration or unavailable database can fail before a
 checkpoint exists. Inspect the sanitized service log. Fix the cause, run
 the preview and use the authorized manual apply command to retry. A busy
 manual operation exits 75. Do not relaunch predictive processing for this.
-If the session feed lacks new corroboration, do not approve new labels
-manually on username alone. A refresh does not ingest missing sessions.
 
-The PlexIntel operator owns refresh monitoring and recovery. Check the
-latest successful checkpoint, verification age and source membership
-freshness separately. At review time Acorn had no independent playback-session
-ingestion timer. A recent successful refresh can therefore reuse older
-memberships. Newly discovered accounts can remain pseudonymous until an
-authorized session import independently corroborates them. Review the
-upstream feed with its operator if coverage stalls. Do not install a timer
-or start a predictive run to repair missing evidence.
+The PlexIntel operator monitors the last successful checkpoint, age,
+unresolved counts and authorization changes. Check that the owner
+account credential remains valid and ordinary user synchronization ran.
+A failed daily sync cannot renew verification. Investigate before the
+36-hour limit and preview independently after correcting any issue.
 
 After a failed refresh, the last committed links remain subject to all
 current directory checks and the original 36-hour verification window.
