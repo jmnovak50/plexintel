@@ -777,7 +777,7 @@ test('historical automatic retrieval stops on replacement, cancellation and deni
   await app.wait('Waiting')
   await app.deliver(preparing)
   await app.wait('Preparing')
-  await app.frame.locator('#content button').evaluate(button => button.click())
+  await app.frame.getByText('Stop checking').evaluate(button => button.click())
   await app.wait('stopped')
   await app.send({method:'ui/notifications/tool-input',params:{arguments:{}}})
   await app.wait('Waiting')
@@ -807,4 +807,31 @@ test('historical legacy and no-serverTools hosts show manual fallback without a 
   assert.match(await app.frame.locator('#content').innerText(), /same report/)
   assert.equal(await app.frame.locator('#content button').count(), 0)
   assert.deepEqual(app.requests, [])
+})
+
+test('a host can wait for confirmation beyond 15 seconds without overlapping calls', async t => {
+  const app = await pollingApp(t)
+  await app.frame.getByText('Check now').evaluate(button => button.click())
+  await app.page.waitForFunction(() => messages.some(m => m.method === 'tools/call'))
+  await app.page.clock.runFor(65000)
+  assert.equal(await app.frame.getByText('Check now').isDisabled(), true)
+  const calls = await app.page.evaluate(() => messages.filter(m => m.method === 'tools/call'))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].params.arguments.prepared_only, true)
+  await app.send({id:calls[0].id, result:{content:[], structuredContent:dashboard}})
+  await app.wait('42 plays')
+  assert.deepEqual(app.requests, [])
+})
+
+test('an expired report offers an explicit conversational fallback without re-preparing', async t => {
+  const app = await pollingApp(t)
+  const first = await nextCheck(app, 0)
+  await app.send({id:first.id, result:{isError:true, content:[{
+    type:'text', text:'Watch statistics unavailable (expired). No totals returned.'
+  }]}})
+  await app.wait('stopped')
+  assert.match(await app.frame.locator('#content').innerText(), /expired.*Omit prepared_only/)
+  await app.page.clock.fastForward(400000)
+  assert.equal(await app.page.evaluate(() => messages.filter(m => m.method === 'tools/call').length), 1)
+  assert.equal(await app.frame.locator('.total').count(), 0)
 })

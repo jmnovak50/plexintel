@@ -100,7 +100,12 @@ export async function connectView<T>(view: View<T>) {
     status('The tool did not supply usable results.')
   }
   const call: ServerCall = async (name, args, signal) => {
-    const result = await app.callServerTool({ name, arguments: args }, { timeout: 15_000, signal })
+    // Some hosts wait for explicit user approval before forwarding a tool call.
+    const result = await app.callServerTool({ name, arguments: args }, { timeout: 125_000, signal })
+    if (result.isError && result.content.some(item =>
+      item.type === 'text' && item.text.includes('Watch statistics unavailable (expired)'))) {
+      throw new Error('Preparation expired')
+    }
     if (result.isError || !result.structuredContent) throw new Error('Report unavailable')
     return result.structuredContent
   }
