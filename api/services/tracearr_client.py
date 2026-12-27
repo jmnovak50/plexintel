@@ -79,6 +79,7 @@ class Settings(BaseModel):
     origin: str
     server_id: UUID
     key_file: Path
+    identity_machine_id: str | None = Field(default=None, min_length=1, max_length=128)
     personal_enabled: StrictBool = False
     catalog_verified: StrictBool = False
     reviewed: tuple[ReviewedAccount, ...] = ()
@@ -105,6 +106,10 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def one_to_one(self):
+        if self.identity_machine_id and self.personal_enabled:
+            raise ValueError("Viewer resolution cannot enable personal analytics")
+        if self.identity_machine_id and not self.catalog_verified:
+            raise ValueError("Viewer resolution requires a verified server binding")
         for name in ("identity_id", "local_id", "account_id", "external_id", "label"):
             if len({str(getattr(x, name)).strip().casefold() for x in self.reviewed}) != len(self.reviewed):
                 raise ValueError("Ambiguous mapping")
@@ -134,6 +139,7 @@ class Account(SourceModel):
 
 
 class Identity(SourceModel):
+    plex_account_id: str | int | None = None
     id: UUID
     email: str | None
     accounts: list[Account]
