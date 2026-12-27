@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import logging
 import re
 import time
+from calendar import monthrange
 from collections import defaultdict
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from threading import BoundedSemaphore
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -22,11 +24,14 @@ from pydantic import (
     StrictBool,
     StrictInt,
     ValidationError,
+    field_serializer,
     field_validator,
     model_validator,
 )
 
 from api.db.connection import get_database_url
+from api.services import historical_windows as history
+from api.services.viewer_identity import load_labels
 from api.services.mcp_auth import MCPAuthContext
 from api.services.tracearr_client import (
     AnalyticsError,
@@ -67,6 +72,7 @@ Dimension = Literal[
     "year",
     "platform",
     "device",
+    "product",
     "engagement_band",
 ]
 DEFINITIONS = {
@@ -99,13 +105,18 @@ class Input(BaseModel):
 
 
 class Relative(Input):
-    last: StrictInt = Field(gt=0, le=8784)
-    unit: Literal["hours", "days"]
+    last: StrictInt = Field(gt=0)
+    unit: Literal["hours", "days", "weeks", "months", "years"]
 
 
 class Absolute(Input):
     start: AwareDatetime
     end: AwareDatetime
+
+    @field_serializer("start", "end", when_used="json")
+    def wire_time(self, value: datetime) -> str:
+        # All echoed bounds must pass the same millisecond-only input contract.
+        return instant(value)
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -120,11 +131,17 @@ class Absolute(Input):
 
 
 class Calendar(Input):
-    calendar: Literal["day", "week", "month", "year"]
+    calendar: Literal["day", "week", "month", "quarter", "year"]
     on: date | None = Field(None, description="Local date in the requested period. Current periods end now.")
 
 
-Period = Relative | Absolute | Calendar
+class Named(Input):
+    named: Literal["today", "yesterday", "mtd", "qtd", "ytd", "lifetime"]
+
+
+Period = Relative | Absolute | Calendar | Named
+Comparison = Literal["previous_period", "year_over_year"] | Period
+ViewerLabel = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[\w .’'-]+$")]
 
 
 class Order(Input):
@@ -159,10 +176,13 @@ class Query(Input):
     metrics: list[Metric] = Field(default_factory=lambda: list(DEFAULT_METRICS), min_length=1, max_length=12)
     filters: Filters = Field(default_factory=Filters)
     breakdowns: list[Breakdown] = Field(default_factory=list, max_length=5)
-    compare: Literal["previous_period"] | None = None
+    compare: Comparison | None = None
+    viewer: ViewerLabel | None = None
 
     @model_validator(mode="after")
     def consistent(self):
+        if self.viewer is not None and self.scope != "server":
+            raise ValueError("Viewer labels require server scope")
         if (self.scope == "user") != (self.user is not None):
             raise ValueError("Only scope=user requires a reviewed user label")
         if len(set(self.metrics)) != len(self.metrics) or len({b.id for b in self.breakdowns}) != len(
@@ -190,49 +210,89 @@ def calendar_start(day, unit):
         return day - timedelta(days=day.weekday())
     if unit == "month":
         return day.replace(day=1)
+    if unit == "quarter":
+        return day.replace(month=1 + (day.month - 1) // 3 * 3, day=1)
     if unit == "year":
         return day.replace(month=1, day=1)
     return day
 
 
-def windows(query: Query, now: datetime, max_days: int):
+def shift_months(local, amount):
+    year, month = divmod(local.year * 12 + local.month - 1 + amount, 12)
+    return local.replace(year=year, month=month + 1, day=min(local.day, monthrange(year, month + 1)[1]))
+
+
+def shift_in_zone(instant, amount, zone):
+    wall = shift_months(instant.astimezone(zone), amount)
+    result = wall.astimezone(UTC)
+    if result.astimezone(zone).replace(tzinfo=None) != wall.replace(tzinfo=None):
+        raise AnalyticsError("nonexistent_local_boundary")
+    return result
+
+
+def interval(period, now, zone):
+    if isinstance(period, Named):
+        if period.named == "lifetime":
+            return None, now
+        today = now.astimezone(zone).date()
+        if period.named == "yesterday":
+            return midnight(today - timedelta(days=1), zone), midnight(today, zone)
+        unit = {"today": "day", "mtd": "month", "qtd": "quarter", "ytd": "year"}[period.named]
+        period = Calendar(calendar=unit)
+    if isinstance(period, Calendar):
+        unit = period.calendar
+        first = calendar_start(period.on or now.astimezone(zone).date(), unit)
+        following = (first + timedelta(days=1 if unit == "day" else 7)
+                     if unit in ("day", "week") else shift_months(first, {"month": 1, "quarter": 3, "year": 12}[unit]))
+        return midnight(first, zone), min(midnight(following, zone), now)
+    if isinstance(period, Relative):
+        if period.unit in ("months", "years"):
+            return shift_in_zone(now, -period.last * (12 if period.unit == "years" else 1), zone), now
+        return now - timedelta(**{period.unit: period.last}), now
+    return period.start.astimezone(UTC), period.end.astimezone(UTC)
+
+
+def comparison_range(query, start, end, now, zone):
+    if not isinstance(query.compare, str):
+        return interval(query.compare, now, zone)
+    if start is None:
+        raise AnalyticsError("choose_explicit_comparison")
+    if query.compare == "year_over_year":
+        # A complete calendar day surrounding leap day must stay one local day.
+        if (isinstance(query.period, Calendar) and query.period.calendar == "day"
+                or isinstance(query.period, Named) and query.period.named == "yesterday"):
+            day = start.astimezone(zone).date()
+            if end == midnight(day + timedelta(days=1), zone):
+                prior = shift_months(day, -12)
+                return midnight(prior, zone), midnight(prior + timedelta(days=1), zone)
+        return shift_in_zone(start, -12, zone), shift_in_zone(end, -12, zone)
+    p = query.period
+    if isinstance(p, (Calendar, Named)):
+        unit = p.calendar if isinstance(p, Calendar) else {
+            "yesterday": "day", "today": "day", "mtd": "month", "qtd": "quarter", "ytd": "year"
+        }[p.named]
+        first = start.astimezone(zone).date()
+        prior = midnight(calendar_start(first - timedelta(days=1), unit), zone)
+        complete = calendar_start(end.astimezone(zone).date(), unit) != first
+        return prior, start if complete else min(start, prior + (end - start))
+    if isinstance(p, Relative) and p.unit in ("months", "years"):
+        return shift_in_zone(end, -2 * p.last * (12 if p.unit == "years" else 1), zone), start
+    return start - (end - start), start
+
+
+def windows(query: Query, now: datetime, max_days=None):
+    # max_days is retained for old callers. It no longer rejects a reporting horizon.
     try:
         zone = ZoneInfo(query.timezone)
-    except (ValueError, ZoneInfoNotFoundError):
-        raise AnalyticsError("invalid_period") from None
-    period = query.period
-    now = now.astimezone(UTC).replace(microsecond=now.microsecond // 1000 * 1000)
-    if isinstance(period, Calendar):
-        day = calendar_start(period.on or now.astimezone(zone).date(), period.calendar)
-        following = calendar_start(
-            day + timedelta(days={"day": 1, "week": 7, "month": 32, "year": 366}[period.calendar]),
-            period.calendar,
-        )
-        start = midnight(day, zone)
-        finish = midnight(following, zone)
-        end = min(finish, now)
-        prior = midnight(calendar_start(day - timedelta(days=1), period.calendar), zone)
-        prior_end = start if end == finish else min(start, prior + (end - start))
-    else:
-        if isinstance(period, Relative):
-            start, end = now - timedelta(**{period.unit: period.last}), now
-        else:
-            start, end = period.start.astimezone(UTC), period.end.astimezone(UTC)
-        prior, prior_end = start - (end - start), start
-    pairs = [(start, end)]
-    if query.compare:
-        pairs.append((prior, prior_end))
-    for left, right in pairs:
-        if left >= right or right > now:
+        now = now.astimezone(UTC).replace(microsecond=now.microsecond // 1000 * 1000)
+        pairs = [interval(query.period, now, zone)]
+        if query.compare:
+            pairs.append(comparison_range(query, *pairs[0], now, zone))
+        if any((a is not None and a >= b) or b > now for a, b in pairs):
             raise AnalyticsError("invalid_period")
-        span = (
-            right.astimezone(zone).replace(tzinfo=None) - left.astimezone(zone).replace(tzinfo=None)
-            if isinstance(period, Calendar)
-            else right - left
-        )
-        if span > timedelta(days=max_days):
-            raise AnalyticsError("period_too_long")
-    return zone, pairs
+        return zone, pairs
+    except (ValueError, OverflowError, ZoneInfoNotFoundError):
+        raise AnalyticsError("invalid_period") from None
 
 
 def read_local(sql, args=()):
@@ -265,6 +325,8 @@ def verify_actor(actor: MCPAuthContext):
 
 
 def authorize(actor, q, settings):
+    if q.scope != "self" and not actor.is_admin:
+        raise AnalyticsError("forbidden")
     if q.scope == "server":
         return None
     if not settings.personal_enabled:
@@ -365,6 +427,16 @@ def device(value):
     return "Other"
 
 
+def product(value):
+    # Do not echo arbitrary player/device names into an administrator report.
+    return {
+        "plex for apple tv": "Apple TV", "plex for tvos": "Apple TV", "plex for roku": "Roku",
+        "plex for ios": "iOS", "plex for android": "Android", "plex for android (tv)": "Android TV",
+        "plex web": "Web", "plex for windows": "Windows", "plex for mac": "macOS",
+        "plex for samsung": "Samsung", "plex for lg": "LG", "plexamp": "Plexamp",
+    }.get((value or "").strip().casefold(), "Other" if value else "Unknown")
+
+
 def selected(p, filters):
     return (
         p.media_type in filters.media_types
@@ -394,7 +466,10 @@ class Groups(BaseModel):
 
 
 class Report(BaseModel):
-    start: str
+    start: str | None
+    first_record: str | None = None
+    last_record: str | None = None
+    history_complete: Literal["unknown"] = "unknown"
     end_exclusive: str
     page_traversal_complete: bool
     totals: Measures
@@ -413,6 +488,11 @@ class WatchStatistics(BaseModel):
     scope: Scope
     subject: str | None
     observed_at: str
+    requested_period: Period
+    requested_comparison: Comparison | None = None
+    fetched_at: str | None = None
+    strategy: Literal["direct", "prepared"] = "direct"
+    viewer: str | None = None
     timezone: str
     filters: Filters
     definitions: dict[str, str]
@@ -479,6 +559,8 @@ def dimension(field, p, zone, labels, runtimes):
         value = p.media_type
     elif field == "platform":
         value = platform(p.platform)
+    elif field == "product":
+        value = product(p.product)
     elif field == "device":
         value = device(p.device)
     elif field == "engagement_band":
@@ -531,7 +613,9 @@ def aggregate(q, bounds, plays, zone, labels, runtimes):
             rows.sort(key=rank)
         result[b.id] = Groups(group_count=len(rows), truncated=len(rows) > b.limit, rows=rows[: b.limit])
     return Report(
-        start=instant(bounds[0]),
+        start=instant(bounds[0]) if bounds[0] else None,
+        first_record=instant(min(p.started_at for p in plays)) if plays else None,
+        last_record=instant(max(p.started_at for p in plays)) if plays else None,
         end_exclusive=instant(bounds[1]),
         page_traversal_complete=True,
         totals=measures(plays, q.metrics, runtimes),
@@ -551,29 +635,72 @@ def changes(current, previous):
     return result
 
 
-async def build_report(actor, query, now, settings):
+async def build_report(actor, query, now, settings, *, prepared_only=False):
     subject = authorize(actor, query, settings)
-    try:
-        zone, bounds = windows(query, now, settings.max_days)
-    except (ValueError, OverflowError):
-        raise AnalyticsError("invalid_period") from None
-    await anyio.to_thread.run_sync(verify_actor, actor, abandon_on_cancel=True)
+    zone, bounds = windows(query, now)
+    started = time.monotonic()
+
+    async def recheck():
+        await anyio.to_thread.run_sync(verify_actor, actor, abandon_on_cancel=True)
+
+    await recheck()
+    prepared = query.scope == "server" and history.prepare_needed(bounds, settings)
+    if prepared_only and not prepared:
+        raise AnalyticsError("expired")
+    if prepared:
+        # Only raw server rows can be reused. Current filters, labels, metrics and
+        # catalog checks run anew. Bind to the mapped principal and the server.
+        calendar_keys = tuple(a for (a, _), p in zip(bounds, (query.period, query.compare))
+                              if isinstance(p, (Calendar, Named)))
+        principal = sha256(f"{actor.email.strip().lower()}\0{actor.plex_username}".encode()).digest()
+        key = (settings.origin, settings.server_id, settings.identity_machine_id, query.scope, principal,
+               actor.auth_method, actor.user_id, query.timezone, calendar_keys,
+               query.model_dump_json(include={"period", "compare"}))
+        # Pending status costs one local role check and no upstream requests.
+        history.cache.check(key, prepared_only=prepared_only)
+    need_labels = bool(query.viewer) or any("user" in b.dimensions for b in query.breakdowns)
+    resolved = {}
     async with Tracearr(settings) as provider:
         await provider.verify()
         if subject:
             await provider.confirm(subject)
-        samples = []
-        for start, end in bounds:
-            # A resume can move a chain's reported start. Each window needs its own traversal.
-            events = await provider.history(start, end, subject)
-            samples.append([p for p in events if selected(p, query.filters)])
+        if need_labels and query.scope == "server" and settings.identity_machine_id:
+            directory = await provider.directory()
+            resolved = await anyio.to_thread.run_sync(
+                load_labels, settings, directory, read_local, abandon_on_cancel=True
+            )
+        if query.viewer:
+            matches = [k for k, (_, name) in resolved.items() if name.casefold() == query.viewer.casefold()]
+            if len(matches) != 1:
+                raise AnalyticsError("identity_unresolved")
+            wanted = matches[0]
+        if prepared:
+            batch = await history.cache.get(key, lambda: history.prepare(settings, bounds, recheck),
+                                            prepared_only=prepared_only)
+            bounds, raw, fetched = batch.bounds, batch.samples, batch.fetched
+        else:
+            raw = [await provider.history(a, b, subject) for a, b in bounds]
+            fetched = datetime.now(UTC)
+
+        for sample in raw:
+            for p in sample:
+                uid = str(p.user.id)
+                if uid in resolved and str(p.user.server_user_id) != resolved[uid][0]:
+                    del resolved[uid]
+        if query.viewer and wanted not in resolved:
+            raise AnalyticsError("identity_unresolved")
+        samples = [
+            [p for p in sample if selected(p, query.filters) and (not query.viewer or str(p.user.id) == wanted)]
+            for sample in raw
+        ]
         plays = [p for sample in samples for p in sample]
         viewers = sorted({p.user.id for p in plays})
-        labels = {uid: f"Unmapped viewer {i}" for i, uid in enumerate(viewers, 1)}
+        labels = {uid: resolved.get(str(uid), (None, f"Unmapped viewer {i}"))[1]
+                  for i, uid in enumerate(viewers, 1)}
         if subject:
             labels[subject.identity_id] = "Self" if query.scope == "self" else subject.label
-        elif any("user" in b.dimensions for b in query.breakdowns):
-            # One directory traversal for administrative labels, never a history call per viewer.
+        elif need_labels and not settings.identity_machine_id:
+            # Backward compatibility for explicitly reviewed legacy deployments only.
             links = [link for link in settings.reviewed if link.identity_id in labels]
             if links:
                 people = {person.id: person for person in await provider.directory()}
@@ -581,8 +708,7 @@ async def build_report(actor, query, now, settings):
                     person = people.get(link.identity_id)
                     if person is None or any(
                         p.user.server_user_id != link.account_id
-                        for p in plays
-                        if p.user.id == link.identity_id
+                        for p in plays if p.user.id == link.identity_id
                     ):
                         raise AnalyticsError("identity_unresolved")
                     provider.check_binding(person, link)
@@ -598,12 +724,18 @@ async def build_report(actor, query, now, settings):
         ),
         "First matching segment determines time and client groups. Separate windows can share a chain.",
     ]
-    if query.compare and isinstance(query.period, Calendar):
+    if prepared:
+        notes.append("Prepared exact window. Rolling boundaries reflect the initial request. Refreshes after ten minutes.")
+    if any(a is None for a, _ in bounds):
+        notes.append("Lifetime covers available recorded plays up to the exclusive end. Earlier missing records are unknown.")
+    if any(not sample for sample in samples):
+        notes.append("An empty window means no qualifying records were returned. It cannot prove inactivity.")
+    if query.compare == "previous_period" and isinstance(query.period, (Calendar, Named)):
         notes.append(
             "Previous calendar period. Partial periods compare equal elapsed time capped at its end."
         )
     if any("user" in b.dimensions for b in query.breakdowns):
-        notes.append("Only reviewed viewer labels are named. Unmapped numbers apply to this report only.")
+        notes.append("Only verified viewer labels are named. Unmapped numbers apply to this report only.")
     runtimes = None
     if {"average_engagement", "engaged_count"}.intersection(query.metrics) or any(
         "engagement_band" in b.dimensions for b in query.breakdowns
@@ -614,9 +746,10 @@ async def build_report(actor, query, now, settings):
         else:
             notes.append("Catalog binding unverified. Engagement unavailable.")
         notes.append("Engagement excludes plays without validated catalog runtime. See eligible_runtimes.")
-    reports = [
-        aggregate(query, pair, sample, zone, labels, runtimes) for pair, sample in zip(bounds, samples)
-    ]
+    reports = []
+    for pair, sample in zip(bounds, samples):
+        reports.append(await anyio.to_thread.run_sync(aggregate, query, pair, sample, zone, labels, runtimes))
+    await recheck()
     current = reports[0]
     previous = reports[1] if query.compare else None
     result = WatchStatistics(
@@ -625,6 +758,11 @@ async def build_report(actor, query, now, settings):
         timezone=query.timezone,
         filters=query.filters,
         observed_at=instant(now),
+        requested_period=query.period,
+        requested_comparison=query.compare,
+        fetched_at=instant(fetched),
+        strategy="prepared" if prepared else "direct",
+        viewer=query.viewer,
         definitions={m: DEFINITIONS[m] for m in query.metrics},
         coverage=notes,
         current=current,
@@ -636,12 +774,12 @@ async def build_report(actor, query, now, settings):
     log.info(
         "Watch statistics complete requests=%d duration_ms=%d",
         provider.requests,
-        (datetime.now(UTC) - now) // timedelta(milliseconds=1),
+        int((time.monotonic() - started) * 1000),
     )
     return result
 
 
-async def statistics(actor: MCPAuthContext | None, query: Query) -> WatchStatistics:
+async def statistics(actor: MCPAuthContext | None, query: Query, *, prepared_only=False) -> WatchStatistics:
     if (
         not actor
         or actor.auth_method != "jwt"
@@ -656,7 +794,8 @@ async def statistics(actor: MCPAuthContext | None, query: Query) -> WatchStatist
     start = time.monotonic()
     try:
         with anyio.fail_after(MAX_SECONDS):
-            report = await build_report(actor, query, datetime.now(UTC), Settings.load())
+            report = await build_report(actor, query, datetime.now(UTC), Settings.load(),
+                                        **({"prepared_only": True} if prepared_only else {}))
             if time.monotonic() - start > MAX_SECONDS:
                 raise AnalyticsError("budget_exceeded")
             return report

@@ -50,8 +50,7 @@ def test_rolling_and_local_month_bounds():
     assert previous_end == start
     _, ((start, end),) = wa.windows(query(period={"calendar": "month", "on": "2024-02-21"}), now, 31)
     assert end - start == timedelta(days=29)
-    with pytest.raises(wa.AnalyticsError, match="period_too_long"):
-        wa.windows(query(period={"calendar": "year", "on": "2024-01-01"}), now, 31)
+    assert len(wa.windows(query(period={"calendar": "year", "on": "2024-01-01"}), now, 31)[1]) == 1
     assert len(wa.windows(query(period={"calendar": "year", "on": "2024-01-01"}), now, 366)[1]) == 1
 
 
@@ -257,7 +256,8 @@ def test_no_partial_results_after_failure(tmp_path, caplog):
         return metadata(req)
 
     with pytest.raises(wa.AnalyticsError, match="source_unauthorized"):
-        execute(config(tmp_path, page_size=1), query(), handler)
+        short = query(period={"start": tc.instant(START), "end": tc.instant(START + timedelta(days=1))})
+        execute(config(tmp_path, page_size=1), short, handler)
     assert all(s not in caplog.text for s in ["private-detail", "secret-cursor", "trr_pub_"])
 
 
@@ -444,7 +444,7 @@ def test_unsupported_ranges_fail_before_upstream(tmp_path):
         patch.object(wa, "Tracearr") as provider,
     ):
         for q in (
-            query(period={"last": 32, "unit": "days"}),
+            query(period={"named": "lifetime"}, compare="previous_period"),
             query(timezone="/invalid"),
             query(period={"start": tc.instant(END), "end": tc.instant(START)}),
         ):

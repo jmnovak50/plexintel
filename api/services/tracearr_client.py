@@ -171,6 +171,7 @@ class Play(SourceModel):
     year: StrictInt | None = None
     platform: str | None = None
     device: str | None = None
+    product: str | None = None
 
     @field_validator("started_at", mode="before")
     @classmethod
@@ -213,14 +214,22 @@ class MinuteBudget:
         self.lock = Lock()
         self.times = deque()
 
-    def take(self, limit):
+    def acquire(self, limit, *, spacing=0.0):
+        """Reserve one start atomically or return a monotonic wait in seconds."""
         with self.lock:
             now = time.monotonic()
             while self.times and self.times[0] <= now - 60:
                 self.times.popleft()
             if len(self.times) >= limit:
-                raise AnalyticsError("rate_limited")
+                return max(.001, self.times[-limit] + 60 - now)
+            if spacing and self.times and self.times[-1] + spacing > now:
+                return self.times[-1] + spacing - now
             self.times.append(now)
+            return 0.
+
+    def take(self, limit):
+        if self.acquire(limit):
+            raise AnalyticsError("rate_limited")
 
 
 _worker_budget = MinuteBudget()
@@ -240,6 +249,10 @@ def retry_delay(header: str | None) -> float:
 
 
 class Tracearr:
+    request_limit = 25
+    byte_limit = 16 * 1024**2
+    record_limit = 2000
+
     def __init__(self, settings: Settings, *, transport=None, budget=None):
         self.settings = settings
         self.transport = transport
@@ -265,13 +278,16 @@ class Tracearr:
         with anyio.move_on_after(1, shield=True):
             await self.transport.aclose()
 
+    async def reserve(self):
+        self.budget.take(self.settings.requests_per_minute)
+
     async def _get(self, path: str, **params):
         if path not in _ALLOWED and not re.fullmatch(r"users/[a-f0-9-]{36}", path):
             raise AnalyticsError("unsupported")
         for attempt in range(2):
-            if self.requests >= 25:
+            if self.requests >= self.request_limit:
                 raise AnalyticsError("budget_exceeded")
-            self.budget.take(self.settings.requests_per_minute)
+            await self.reserve()
             self.requests += 1
             # Transport directly avoids HTTPX's INFO log of private query strings.
             request = httpx.Request(
@@ -300,7 +316,7 @@ class Tracearr:
                         body = bytearray()
                         async for chunk in response.aiter_bytes():
                             self.bytes += len(chunk)
-                            if self.bytes > 16 * 1024**2 or len(body) + len(chunk) > 4 * 1024**2:
+                            if self.bytes > self.byte_limit or len(body) + len(chunk) > 4 * 1024**2:
                                 raise AnalyticsError("budget_exceeded")
                             body.extend(chunk)
                         return TypeAdapter(dict).validate_json(body)
@@ -373,7 +389,7 @@ class Tracearr:
                 raise AnalyticsError("incomplete")
             if path == "history":
                 self.records += len(page.data)
-            if self.records > 2000:
+            if self.records > self.record_limit:
                 raise AnalyticsError("budget_exceeded")
             yield page.data
             if cursor is None:
@@ -396,9 +412,10 @@ class Tracearr:
     async def history(self, start, end, subject: ReviewedAccount | None):
         params = {
             "server_id": str(self.settings.server_id),
-            "since": instant(start),
             "until": instant(end - timedelta(milliseconds=1)),
         }
+        if start is not None:
+            params["since"] = instant(start)
         if subject:
             params["user_id"] = str(subject.identity_id)
         plays = []
@@ -412,7 +429,8 @@ class Tracearr:
                 if (
                     play.id in seen
                     or (previous and key >= previous)
-                    or not start <= play.started_at < end
+                    or (start is not None and play.started_at < start)
+                    or play.started_at >= end
                     or play.server_id != self.settings.server_id
                     or accounts.setdefault(play.user.server_user_id, play.user.id) != play.user.id
                     or (
