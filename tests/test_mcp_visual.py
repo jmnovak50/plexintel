@@ -76,7 +76,7 @@ def test_visual_statistics_reconciles_and_reauthorizes(tmp_path, caplog):
                 assert not result.get("isError"), result
                 data = result["structuredContent"]
                 assert [c["type"] for c in result["content"]] == ["text"]
-                for key in set(original) - {"observed_at"}:
+                for key in set(original) - {"observed_at", "fetched_at"}:
                     assert data["report"][key] == original[key]
                 assert data["report"]["current"]["totals"]["values"]["watch_time_ms"] == 192000
                 assert data["report"]["changes"]["playback_count"]["percent"] == 100
@@ -105,7 +105,7 @@ def test_visual_scope_and_unsupported_specs(tmp_path):
     async def run():
         async with wire() as rpc:
             for extra in [{"rows": []}, {"handle": "expired"}, {"query": {**QUERY, "totals": {}}},
-                          {"query": {**QUERY, "period": {"last": 32, "unit": "days"}}},
+                          {"query": {**QUERY, "period": {"last": 0, "unit": "days"}}},
                           {"query": {**QUERY, "scope": "self"}}, {"query": {**QUERY, "scope": "user", "user": "A"}},
                           {"presentation": {"sections": [{"type": "time_series", "metric": "active_users", "breakdown": "players"}]}},
                           {"presentation": {"sections": [{"type": "table", "metrics": ["not_real"]}]}},
@@ -304,6 +304,7 @@ def test_visual_recommendations_postgres_page_parity():
     ({"last": 72, "unit": "hours"}, "playback_count", [], "kpi"),
     ({"last": 7, "unit": "days"}, "active_users", [], "kpi"),
     ({"last": 30, "unit": "days"}, "watch_time_ms", [{"id": "daily", "dimensions": ["day"]}], "time_series"),
+    ({"last": 90, "unit": "days"}, "watch_time_ms", [], "kpi"),
     ({"last": 31, "unit": "days"}, "playback_count", [{"id": "client", "dimensions": ["platform"]}], "bar"),
 ])
 def test_dashboard_defaults_and_empty_windows(tmp_path, duration, metric, groups, kind):
@@ -351,3 +352,94 @@ def test_rankings_and_metric_visibility_are_query_bound():
     ]:
         with pytest.raises((ValidationError, ValueError)):
             m.dashboard.Dashboard(sections=[bad]).validate_selection(query)
+
+
+def test_lifetime_and_arbitrary_comparison_both_routes(tmp_path):
+    from api.services import historical_windows as history
+    from tests.test_tracearr_client import uid
+
+    comparison = {"start": tc.instant(START), "end": tc.instant(END + timedelta(milliseconds=123))}
+    q = {"scope": "server", "period": {"named": "lifetime"}, "compare": comparison,
+         "metrics": ["watch_time_ms"], "viewer": "Example",
+         "breakdowns": [dict(id="clients", dimensions=["product"])]}
+
+    def handle(req):
+        if req.url.path.endswith("/history"):
+            return response([event(product="Plex for Apple TV")])
+        return metadata(req)
+
+    def read(sql, *args):
+        if "viewer_link" in sql:
+            return [(uid(2), uid(3), "123", None, "test", "Example")]
+        return [(1, "test", True)]
+
+    async def run():
+        async with wire() as rpc:
+            for path in ("/mcp", "/mcp/"):
+                original = (await rpc("get_watch_statistics", q, path=path))["structuredContent"]
+                args = {"query": q, "presentation": {"duration_format": "days", "sections": [
+                    {"type": "bar", "metric": "watch_time_ms", "breakdown": "clients"}]}}
+                visual = await rpc("show_watch_statistics", args, path=path)
+                data = visual["structuredContent"]
+                assert data["query"]["compare"] == comparison
+                assert data["report"]["current"] == original["current"]
+                assert data["report"]["changes"]["watch_time_ms"]["difference"] == 0
+                assert "Apple TV" in str(data) and uid(2) not in str(data)
+                denied = await rpc("show_watch_statistics", args, dict(ADMIN, is_admin=False), path)
+                assert denied["isError"] and "structuredContent" not in denied
+
+    def source(settings):
+        return mock(settings, handle)
+
+    with (patch.object(history, "cache", history.WindowCache()), patch.object(wa, "read_local", read),
+          patch.object(wa, "Tracearr", source), patch.object(history, "PreparedSource", source),
+          patch.object(tc.Settings, "load", return_value=config(tmp_path, identity_machine_id="test", catalog_verified=True))):
+        anyio.run(run)
+
+
+def test_preparation_retry_across_mcp_requests(tmp_path):
+    import asyncio
+    from api.services import historical_windows as history
+
+    async def run():
+        finish = asyncio.Event()
+        calls = []
+
+        async def fetch(settings, bounds, check):
+            calls.append(bounds)
+            await finish.wait()
+            await check()
+            return history.Batch(bounds, [[tc.Play.model_validate(event())]], END, 1, 2000)
+
+        q = {"scope": "server", "period": {"named": "lifetime"}}
+        with patch.object(history, "prepare", fetch), patch.object(history, "PROMPT_SECONDS", .01):
+            async with wire() as rpc:
+                result = await rpc("show_watch_statistics", {"query": q})
+                assert not result.get("isError")
+                pending = result["structuredContent"]
+                assert pending["version"] == "watch-preparing/1" and pending["report"] is None
+                assert "Retry the same request" in str(result)
+                poll = {key: pending[key] for key in ("query", "presentation")}
+                poll["prepared_only"] = True
+                again = await rpc("show_watch_statistics", poll, path="/mcp/")
+                assert again["structuredContent"] == pending
+                denied = await rpc("show_watch_statistics", poll, dict(ADMIN, is_admin=False))
+                assert denied["isError"] and "structuredContent" not in denied
+                for extra in ({"report_id": "secret"}, {"report": {}}, {"prepared_only": "false"}):
+                    assert (await rpc("show_watch_statistics", {**poll, **extra}))["isError"]
+                finish.set()
+                await history.cache.pending[1]
+                ready = await rpc("show_watch_statistics", poll, path="/mcp/")
+                assert ready["structuredContent"]["report"]["current"]["totals"]["plays"] == 1
+                result = await rpc("get_watch_statistics", q, path="/mcp/")
+                assert result["structuredContent"]["current"]["totals"]["plays"] == 1
+                await history.cache.close()
+                expired = await rpc("show_watch_statistics", poll)
+                assert expired["isError"] and "structuredContent" not in expired
+                assert len(calls) == 1
+
+    with (patch.object(history, "cache", history.WindowCache()),
+          patch.object(wa, "read_local", return_value=[(1, "test", True)]),
+          patch.object(wa, "Tracearr", side_effect=lambda s: mock(s, metadata)),
+          patch.object(tc.Settings, "load", return_value=config(tmp_path))):
+        anyio.run(run)

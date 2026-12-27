@@ -55,11 +55,16 @@ class ParentTransport implements Transport {
   }
 }
 
+export type ServerCall = (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>
+export type Preparation = (value: unknown, call: ServerCall | undefined,
+  signal: AbortSignal, deliver: (value: unknown) => void) => boolean
+
 interface View<T> {
   name: string
   normalize: (value: unknown) => T | null
   render: (value: T) => void
   clearPrivate?: () => void
+  preparation?: Preparation
   status: (message: string) => void
 }
 
@@ -80,7 +85,12 @@ export async function connectView<T>(view: View<T>) {
   // Private apps never keep the last successful DOM through a replacement or denial.
   let standard = false
   let cancelled = false
+  let retrieval: AbortController | undefined
+  let preparing: string | undefined
   function clear() {
+    retrieval?.abort()
+    retrieval = undefined
+    preparing = undefined
     if (!view.clearPrivate) return
     last = undefined
     view.clearPrivate()
@@ -89,8 +99,29 @@ export async function connectView<T>(view: View<T>) {
     clear()
     status('The tool did not supply usable results.')
   }
+  const call: ServerCall = async (name, args, signal) => {
+    const result = await app.callServerTool({ name, arguments: args }, { timeout: 15_000, signal })
+    if (result.isError || !result.structuredContent) throw new Error('Report unavailable')
+    return result.structuredContent
+  }
   function deliver(value: unknown) {
     if (signal.aborted) return
+    if (view.preparation) {
+      // Only the origin-pinned, negotiated standard transport can initiate server calls.
+      const invoke = standard && app.getHostCapabilities()?.serverTools ? call : undefined
+      const signature = JSON.stringify([Boolean(invoke), value])
+      if (retrieval && preparing === signature) return
+      if (retrieval) clear()
+      const task = new AbortController()
+      if (view.preparation(value, invoke, task.signal, next => {
+        if (!task.signal.aborted && retrieval === task) deliver(next)
+      })) {
+        last = undefined
+        retrieval = task
+        preparing = signature
+        return
+      }
+    }
     let result: T | null
     try {
       result = view.normalize(value)

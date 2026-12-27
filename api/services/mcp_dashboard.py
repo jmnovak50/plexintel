@@ -1,11 +1,12 @@
 """Resolve visual selections against an authorized analytics result. Never aggregate here."""
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, Field, StrictBool, field_serializer, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from api.services import watch_analytics as wa
 from api.services.mcp_presentation import Localized, Options
 
+Duration = Literal["human", "hms", "decimal_hours", "minutes", "days", "exact"]
 Precision = Annotated[int, Field(strict=True, ge=0, le=6)]
 Metrics = Annotated[list[wa.Metric], Field(min_length=1, max_length=12)]
 Group = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_]{0,39}$")]
@@ -18,6 +19,7 @@ class Measures(Options):
     breakdown: Group | None = None
     comparison: bool | None = Field(None, strict=True, description="Totals only. Defaults to the query comparison.")
     precision: Precision | None = None
+    duration_format: Duration | None = None
 
     @model_validator(mode="after")
     def compatible(self) -> Self:
@@ -37,6 +39,7 @@ class Chart(Options):
     )
     orientation: Literal["horizontal", "vertical"] | None = None
     precision: Precision | None = None
+    duration_format: Duration | None = None
 
     @model_validator(mode="after")
     def orientation_supported(self) -> Self:
@@ -51,6 +54,7 @@ Section = Annotated[Measures | Chart, Field(discriminator="type")]
 
 
 class Dashboard(Localized):
+    duration_format: Duration = "human"
     source_position: Literal["header", "footer"] = "header"
     expand_definitions: StrictBool = False
     expand_coverage: StrictBool = False
@@ -63,7 +67,7 @@ class Dashboard(Localized):
         for section in self.sections:
             if isinstance(section, Measures):
                 if section.comparison and not query.compare:
-                    raise ValueError("Comparison requires previous_period")
+                    raise ValueError("Comparison requires a second period")
                 metrics = section.metrics
             else:
                 metrics = [section.metric]
@@ -101,25 +105,23 @@ def defaults(query: wa.Query) -> Dashboard:
 
 
 class DashboardResult(BaseModel):
-    version: Literal["watch-dashboard/1"] = "watch-dashboard/1"
+    version: Literal["watch-dashboard/1", "watch-preparing/1"] = "watch-dashboard/1"
     query: wa.Query
-    report: wa.WatchStatistics
+    report: wa.WatchStatistics | None
     presentation: Dashboard
-
-    @field_serializer("query", when_used="json")
-    def repeatable_query(self, query: wa.Query):
-        # The analytical input contract accepts at most millisecond precision.
-        data = query.model_dump(mode="json")
-        if isinstance(query.period, wa.Absolute):
-            data["period"] = {"start": wa.instant(query.period.start), "end": wa.instant(query.period.end)}
-        return data
 
     @model_validator(mode="after")
     def verify_result(self) -> Self:
         q, r = self.query, self.report
         self.presentation.validate_selection(q)
+        if self.version == "watch-preparing/1":
+            if r is not None or q.scope != "server":
+                raise ValueError("Invalid preparation")
+            return self
+        if r is None:
+            raise ValueError("Missing report")
         expected = set(q.metrics)
-        if (r.scope, r.subject, r.timezone, r.filters) != (q.scope, q.user, q.timezone, q.filters):
+        if (r.scope, r.subject, r.timezone, r.filters, r.viewer) != (q.scope, q.user, q.timezone, q.filters, q.viewer):
             raise ValueError("Incorrect report scope")
         if set(r.definitions) != expected or bool(r.previous) != bool(q.compare):
             raise ValueError("Incomplete report")

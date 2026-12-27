@@ -111,7 +111,7 @@ WATCH_URI = "ui://plexintel/watch-statistics-v1.html"
 RECOMMENDATIONS_URI = "ui://plexintel/recommendations-v1.html"
 PRIVATE_TOOLS = {
     "show_recommendations": {*recommendations.Query.model_fields, "presentation"},
-    "show_watch_statistics": {"query", "presentation"},
+    "show_watch_statistics": {"query", "presentation", "prepared_only"},
 }
 
 VISUAL_INSTRUCTIONS = """
@@ -119,9 +119,9 @@ For an interactive watch dashboard, viewing summary, comparison, chart or rankin
 show_watch_statistics ONCE instead of get_watch_statistics. Use get_watch_statistics for
 data-only requests. Apply the same scope rules to both. Never promote self to server on denial.
 For visual follow-ups use the last structured query and presentation as arguments, editing
-only explicitly changed options. Keep scope, user, period, timezone, filters, metrics, ranking,
+only explicitly changed options. Keep scope, user, viewer, period, timezone, filters, metrics, ranking,
 breakdown IDs, limits and column order. Change platform to device in the breakdown dimensions
-while keeping its ID. For comparisons set query.compare=previous_period and enable comparison
+while keeping its ID. Use previous_period, year_over_year or another period for compare and enable comparison
 on the totals. Issue a fresh authorized query each turn. Relative windows move and data can change.
 For visual or ranked personalized recommendations, use show_recommendations once. For plain
 data use get_recommendations. Omit user for self. On follow-ups copy the previous recommendation
@@ -132,6 +132,22 @@ Taste Match is a factual relationship. Neither proves causation. Never substitut
 Never submit result rows, scores or handles. Do not repeat a widget, table or gallery. If no
 widget is supported, use the returned structured data including source, intervals and coverage.
 """.strip()
+
+
+def _watch_error(exc: analytics.AnalyticsError) -> ToolError:
+    logger.warning("Watch statistics failed code=%s", exc.args[0])
+    hint = {
+        "preparing": "Preparing history. Retry the same request in a few minutes.",
+        "expired": "Preparation unavailable. Request the original report again.",
+        "busy": "A report is running. Retry later.",
+        "rate_limited": "Wait at least one minute before retrying.",
+        "budget_exceeded": "Try fewer breakdowns, one period or a narrower interval. Never add separate reports.",
+        "choose_explicit_comparison": "Choose an explicit comparison for lifetime.",
+        "nonexistent_local_boundary": "Use explicit timestamps with offsets.",
+        "invalid_period": "Check the timezone and use increasing boundaries ending no later than now.",
+        "identity_unresolved": "Check authorization and verified viewer label.",
+    }.get(str(exc), "Check access and source availability.")
+    return ToolError(f"Watch statistics unavailable ({exc.args[0]}). No totals returned. {hint}")
 
 
 def _visual_meta(uri: str):
@@ -172,8 +188,14 @@ WATCH STATISTICS
 Use get_watch_statistics once for data or show_watch_statistics once for visual reports.
 These cover totals, trends, popular titles, viewer breakdowns, engagement and comparisons. Never enumerate users or combine
 get_watch_history pages for analytics. Default to self. For an explicitly server-wide
-question use scope=server. For another viewer use scope=user with a reviewed label.
-Both require an administrator. Include all requested breakdowns in the same call.
+question including top users or who watched most movies, use scope=server (admin only).
+Personal statistics are disabled. For explicit admin reports on a specific viewer, set
+scope=server and viewer to a verified friendly label. Never guess a link from a username.
+For a leaderboard sort user by watch_time_ms or the requested metric (e.g. movie_plays).
+Use named lifetime for available records, unsorted month for trends, product for Apple TV
+versus Roku. For 2026 vs 2025 use two calendar year periods with on dates in those years.
+For date ranges use offset timestamps and an exclusive end. Report missing coverage.
+If preparing, let the widget check automatically. Otherwise retry the same arguments later. Never infer activity from missing records. Include all requested breakdowns in the same call.
 For most watched content sort item or series by playback_count descending.
 For combined movie and series rankings use two sorted breakdowns [media_type,item] and
 [media_type,series] with limit 100, and ranked sections with category movies and series.
@@ -1667,11 +1689,11 @@ def _build_mcp_server() -> MCPServer:
         name="get_watch_statistics",
         description=(
             "Retrieve watch statistics data. Use show_watch_statistics for visual reports. Default self. "
-            "Server or reviewed user scopes require an OAuth administrator. Request last hours "
-            "or days, exact start/end (exclusive) with offsets, or a local calendar period. "
+            "Server and verified viewer reports require an OAuth administrator. Use rolling hours "
+            "to years, exact start/end (exclusive) with offsets, calendar periods or named today, yesterday, mtd, qtd, ytd, lifetime. "
             "Use breakdowns for users, time, clients or popular items. Sort rankings by a selected "
-            "metric descending, e.g. item by playback_count. The default history range limit is "
-            "31 days. Report source coverage. Do not enumerate histories on failure."
+            "metric descending. Compare to another period, previous_period or year_over_year. "
+            "Report source coverage. Do not enumerate histories on failure."
         ),
         structured_output=True,
     )
@@ -1683,18 +1705,18 @@ def _build_mcp_server() -> MCPServer:
         filters: analytics.Filters | None = None,
         metrics: list[analytics.Metric] | None = None,
         breakdowns: list[analytics.Breakdown] | None = None,
-        compare: Literal["previous_period"] | None = None,
+        compare: analytics.Comparison | None = None,
+        viewer: analytics.ViewerLabel | None = None,
     ) -> analytics.WatchStatistics:
         try:
             query = analytics.Query(
-                period=period, scope=scope, user=user, timezone=timezone, compare=compare,
+                period=period, scope=scope, user=user, viewer=viewer, timezone=timezone, compare=compare,
                 filters=filters or analytics.Filters(), breakdowns=breakdowns or [],
                 metrics=list(analytics.DEFAULT_METRICS) if metrics is None else metrics,
             )
             return await analytics.statistics(get_current_mcp_auth_context(), query)
         except analytics.AnalyticsError as exc:
-            logger.warning("Watch statistics failed code=%s", exc.args[0])
-            raise ToolError(f"Watch statistics unavailable ({exc.args[0]}). No totals returned.") from None
+            raise _watch_error(exc) from None
         except ValueError:
             raise ToolError("Invalid watch statistics request. Check scope, metrics and period.") from None
 
@@ -1703,29 +1725,43 @@ def _build_mcp_server() -> MCPServer:
         description=(
             "Show authorized watch statistics as an interactive dashboard. Use once for visual requests. "
             "Supply query with period, metrics, scope (server only when explicit, admin only), filters, "
-            "breakdowns and optional compare=previous_period. Personal analytics are disabled. "
+            "breakdowns and optional compare (previous_period, year_over_year or a period). Personal analytics are disabled. "
+            "Use named lifetime, ytd, mtd, qtd, today, yesterday, rolling or calendar periods, or offset ranges. "
+            "For top users sort user by watch_time_ms or movie_plays. Use product for Apple TV vs Roku, month for trends. "
+            "Use viewer only for verified admin filters. Durations default to human. "
             "Select sections using requested metrics and breakdown IDs. Use unsorted day for time_series, "
             "sort by the chosen metric for ranked. Reuse query and modify presentation on follow-ups. "
             "No input rows or duplicate text tables."
         ),
-        meta=_visual_meta(WATCH_URI),
+        meta={**_visual_meta(WATCH_URI), "ui": {"resourceUri": WATCH_URI, "visibility": ["app", "model"]},
+              "openai/widgetAccessible": True},
     )
     async def mcp_show_watch_statistics(
         query: analytics.Query,
         presentation: dashboard.Dashboard | None = None,
+        prepared_only: Annotated[bool, Field(strict=True, description="Widget retrieval only. Omit for new reports.")] = False,
     ) -> Annotated[CallToolResult, dashboard.DashboardResult]:
         try:
             layout = presentation or dashboard.defaults(query)
             layout.validate_selection(query)
-            report = await mcp_get_watch_statistics(**query.model_dump())
+            report = await analytics.statistics(get_current_mcp_auth_context(), query, prepared_only=prepared_only)
             payload = dashboard.DashboardResult(query=query, report=report, presentation=layout)
+        except analytics.AnalyticsError as exc:
+            if str(exc) != "preparing":
+                raise _watch_error(exc) from None
+            return _visual_result(
+                dashboard.DashboardResult(version="watch-preparing/1", query=query, report=None, presentation=layout),
+                "Preparing history. The widget can check for completion on supported hosts. "
+                "Retry the same request in a few minutes if necessary. No totals yet.",
+                128 * 1024,
+            )
         except ValueError:
             raise ToolError("Check the requested metrics, breakdowns and comparison.") from None
         current = report.current
         return _visual_result(
             payload,
-            f"{report.source} · {report.scope} · {current.start} to {current.end_exclusive} (exclusive). "
-            f"{current.totals.plays} qualifying plays. See the report for coverage.",
+            f"{report.source} · {report.scope} · {current.start or 'first available record'} to {current.end_exclusive} (exclusive). "
+            f"{current.totals.plays} qualifying plays recorded. Historical completeness unknown.",
             128 * 1024,
         )
 
@@ -1859,6 +1895,7 @@ class MCPServerRuntime:
                 yield
         finally:
             self._app = None
+            await analytics.history.cache.close()
 
 
 mcp_runtime = MCPServerRuntime()

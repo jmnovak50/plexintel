@@ -477,9 +477,9 @@ test('dashboard uses server measures, comparison units, gaps, layouts and zero e
   const app = await widget(t, { resource: 'watch_statistics', official: true, payload: dashboard })
   const { frame, wait, requests } = app
   await wait('42 plays')
-  assert.deepEqual(await frame.locator('.total').allTextContents(), ['42', '10:46:05.500', '73.1%'])
+  assert.deepEqual(await frame.locator('.total').allTextContents(), ['42', '10h 46m', '73.1%'])
   assert.match(await frame.locator('.change').first().innerText(), /-25%/)
-  assert.match(await frame.locator('.change').nth(1).innerText(), /−03:35:21.834/)
+  assert.match(await frame.locator('.change').nth(1).innerText(), /−3h 35m/)
   assert.match(await frame.locator('.change').last().innerText(), /Unavailable/)
   assert.equal(await frame.locator('svg circle').count(), 3)
   assert.equal((await frame.locator('svg path').getAttribute('d')).split('M').length, 3)
@@ -662,4 +662,149 @@ test('ranked movie and series subsets preserve reported order and truncation war
   assert.match(await frame.locator('section').first().innerText(), /Partial source/)
   assert.equal(await frame.locator('#content > details[open]').count(), 2)
   assert.equal(await frame.locator('#content > .source:last-child').count(), 1)
+})
+
+test('duration settings change display only and preserve authoritative rank', async t => {
+  const app = await widget(t, { resource: 'watch_statistics' })
+  const {frame, ready, deliver} = app
+  await ready()
+  for (const [duration_format, expected] of Object.entries({
+    human: '10h 46m', hms: '10:46:05', minutes: '646.09 min', decimal_hours: '10.77 h',
+    days: '0d 10h 46m', exact: '38765500 ms',
+  })) {
+    const data = structuredClone(dashboard)
+    data.presentation.duration_format = duration_format
+    data.presentation.sections[1].metric = 'watch_time_ms'
+    data.presentation.sections[1].duration_format = 'exact'
+    await deliver(data)
+    await frame.waitForFunction(text => document.querySelectorAll('.total')[1]?.textContent === text, expected)
+    assert.match(await frame.locator('.reading').innerText(), /38765500 ms/)
+    assert.deepEqual(await frame.locator('ol .category').allTextContents(), ['Web', 'TV', 'iOS'])
+  }
+})
+
+test('lifetime reports show verified and unresolved viewers, time coverage and safe product labels', async t => {
+  const data = structuredClone(dashboard)
+  Object.assign(data.report, { fetched_at: period.end_exclusive, strategy: 'prepared' })
+  Object.assign(data.report.current, { start:null, first_record:period.start, last_record:period.end_exclusive,
+    history_complete:'unknown', breakdowns:{
+      viewers:groups('user', [['Example', 32], ['Unmapped viewer 1', 10]]),
+      clients:groups('product', [['Apple TV', 21], ['Roku', 21]]),
+    } })
+  data.query.breakdowns = [{ id:'viewers', dimensions:['user'], sort:{metric:'playback_count', direction:'desc'} },
+    { id:'clients', dimensions:['product'] }]
+  data.presentation.sections = [
+    {type:'ranked', metric:'playback_count', breakdown:'viewers'},
+    {type:'bar', metric:'watch_time_ms', breakdown:'clients'},
+    {type:'table', metrics, breakdown:'viewers'},
+  ]
+  const app = await widget(t, {resource:'watch_statistics', official:true, payload:data})
+  await app.wait('42 plays')
+  assert.deepEqual(await app.frame.locator('ol .category').allTextContents(), ['Example','Unmapped viewer 1'])
+  const text = await app.frame.locator('#content').innerText()
+  for (const word of ['Lifetime', 'Matching starts', 'Historical completeness unknown', 'Apple TV', 'Roku', '10h 46m'])
+    assert.ok(text.includes(word))
+  for (const width of [950, 375, 320]) {
+    await resize(app, width)
+    const lines = await app.frame.locator('ol .category').last().evaluate(label => {
+      const range = document.createRange()
+      range.setStart(label.firstChild, 0)
+      range.setEnd(label.firstChild, 'Unmapped'.length)
+      return range.getClientRects().length
+    })
+    assert.equal(lines, 1)
+    if (width > 320) await evidence(app, 'historical-' + width)
+  }
+  assert.deepEqual(app.requests, [])
+})
+
+const preparing = { version: 'watch-preparing/1', report: null,
+  query: { scope: 'server', period: { named: 'lifetime' } }, presentation: dashboard.presentation }
+
+async function pollingApp(t) {
+  const app = await widget(t, { resource: 'watch_statistics' })
+  await app.send({ id: app.init.id, result: { ...host, hostCapabilities: { serverTools: {} } } })
+  await app.page.waitForFunction(() => messages.some(m => m.method === 'ui/notifications/initialized'))
+  // Accelerate only the app's timers, preserving the actual SDK and messaging.
+  await app.page.clock.install()
+  await app.page.clock.pauseAt(new Date(Date.now() + 1000))
+  await app.deliver(preparing)
+  await app.wait('Preparing')
+  return app
+}
+
+async function nextCheck(app, index) {
+  await app.page.clock.runFor(index < 2 ? 5050 : 10050)
+  await app.page.waitForFunction(i => messages.filter(m => m.method === 'tools/call').length > i, index)
+  return app.page.evaluate(i => messages.filter(m => m.method === 'tools/call')[i], index)
+}
+
+test('historical app checks automatically only with negotiated tools and renders the result', async t => {
+  const app = await pollingApp(t)
+  const first = await nextCheck(app, 0)
+  await app.deliver(preparing) // Repeated host delivery must not restart the polling budget.
+  assert.equal(first.params.name, 'show_watch_statistics')
+  assert.deepEqual(first.params.arguments, {query:preparing.query, presentation:preparing.presentation, prepared_only:true})
+  assert.equal(await app.frame.locator('.total').count(), 0)
+  await app.send({id:first.id, result:{content:[], structuredContent:preparing}})
+  await app.frame.getByText('Still preparing', {exact:false}).waitFor()
+  const second = await nextCheck(app, 1)
+  await app.send({id:second.id, result:{content:[], structuredContent:dashboard}})
+  await app.wait('42 plays')
+  await app.page.clock.fastForward(30000)
+  assert.equal(await app.page.evaluate(() => messages.filter(m => m.method === 'tools/call').length), 2)
+  assert.deepEqual(app.requests, [])
+})
+
+test('historical automatic retrieval stops on replacement, cancellation and denied responses', async t => {
+  const app = await pollingApp(t)
+  const first = await nextCheck(app, 0)
+  await app.send({ method:'ui/notifications/tool-input', params:{arguments:{}} })
+  await app.wait('Waiting')
+  await app.send({id:first.id, result:{content:[], structuredContent:dashboard}})
+  await app.deliver(preparing)
+  await app.wait('Preparing')
+  const second = await nextCheck(app, 1)
+  await app.send({id:second.id, result:{content:[], isError:true, structuredContent:dashboard}})
+  await app.wait('stopped')
+  assert.equal(await app.frame.locator('.total').count(), 0)
+  // Replaying the same notification after denial cannot resume checking.
+  await app.deliver(preparing)
+  await app.page.clock.runFor(6000)
+  assert.equal(await app.page.evaluate(() => messages.filter(m => m.method === 'tools/call').length), 2)
+  await app.wait('stopped')
+  await app.send({method:'ui/notifications/tool-input',params:{arguments:{}}})
+  await app.wait('Waiting')
+  await app.deliver(preparing)
+  await app.wait('Preparing')
+  await app.frame.locator('#content button').evaluate(button => button.click())
+  await app.wait('stopped')
+  await app.send({method:'ui/notifications/tool-input',params:{arguments:{}}})
+  await app.wait('Waiting')
+  await app.deliver(preparing)
+  await app.wait('Preparing')
+  await app.send({method:'ui/notifications/tool-cancelled',params:{}})
+  await app.wait('cancelled')
+  await app.page.clock.fastForward(60000)
+  assert.equal(await app.page.evaluate(() => messages.filter(m => m.method === 'tools/call').length), 2)
+  assert.equal(await app.frame.locator('#content > *').count(), 0)
+})
+
+test('historical checks stop after the deadline even after a suspended tab', async t => {
+  const app = await pollingApp(t)
+  await app.page.clock.fastForward(400000)
+  await app.wait('stopped')
+  assert.equal(await app.page.evaluate(() => messages.some(m => m.method === 'tools/call')), false)
+})
+
+test('historical legacy and no-serverTools hosts show manual fallback without a tool call', async t => {
+  const app = await widget(t, { resource:'watch_statistics', legacy:preparing })
+  await app.wait('Preparing')
+  assert.match(await app.frame.locator('#content').innerText(), /same report/)
+  await app.ready()
+  await app.deliver(preparing)
+  await app.wait('Preparing')
+  assert.match(await app.frame.locator('#content').innerText(), /same report/)
+  assert.equal(await app.frame.locator('#content button').count(), 0)
+  assert.deepEqual(app.requests, [])
 })

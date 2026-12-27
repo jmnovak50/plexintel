@@ -1,8 +1,9 @@
-import { connectView } from './bridge'
+import { connectView, type Preparation } from './bridge'
 import { textNode } from './table'
 
 export function mount<T>(name: string, normalize: (value: unknown) => T | null,
-  draw: (root: HTMLElement, result: T) => string) {
+  draw: (root: HTMLElement, result: T) => string,
+  preparation?: (root: HTMLElement, ...args: Parameters<Preparation>) => boolean) {
   const root = document.getElementById('content')!
   const summary = document.getElementById('window-summary')!
   function clearPrivate() {
@@ -11,6 +12,7 @@ export function mount<T>(name: string, normalize: (value: unknown) => T | null,
   }
   void connectView({
     name, normalize, clearPrivate,
+    preparation: preparation && ((...args) => preparation(root, ...args)),
     status: message => { summary.textContent = message },
     render(result) {
       clearPrivate()
