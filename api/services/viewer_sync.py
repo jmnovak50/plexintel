@@ -6,11 +6,11 @@ import logging
 import anyio
 from psycopg2.extras import Json
 
-from api.db.connection import connect_db
+from api.services import viewer_directory as source
 from api.services.app_settings import get_setting_value
 from api.services.tautulli_api import tautulli_request
 from api.services.tracearr_client import Settings, Tracearr
-from api.services.viewer_identity import MEMBERS, reconcile
+from api.services.viewer_identity import reconcile
 from api.services.watch_analytics import read_local
 
 log = logging.getLogger(__name__)
@@ -23,7 +23,7 @@ async def directory(settings):
             return await client.directory()
 
 
-def collect(settings, read):
+def collect(settings):
     machine = get_setting_value("plex.server_identifier")
     if (not machine or settings.identity_machine_id != machine or not settings.catalog_verified
             or tautulli_request("get_server_info", timeout=6).get("pms_identifier") != machine):
@@ -31,8 +31,15 @@ def collect(settings, read):
     roster = tautulli_request("get_users", timeout=10)
     if not isinstance(roster, list):
         raise ValueError("Unexpected directory")
+    owner, = [r for r in roster if r.get('is_admin') in (True, 1, '1')]
+    # Existing application credential lookup. Neither analytics login can read Plex tokens.
+    (token,), = read_local("SELECT plex_token FROM public.users WHERE username=%s AND plex_token IS NOT NULL",
+                           (owner['username'],))
+    shares = source.sharing(machine, owner, token)
     people = anyio.run(directory, settings)
-    return settings.server_id, machine, people, roster, read(MEMBERS)
+    local = source.read(settings, "SELECT user_id,username,friendly_name FROM public.users")
+    checked, members = source.corroborate(roster, local, owner, shares)
+    return settings.server_id, machine, people, checked, members
 
 
 def run_refresh(settings, *, manual=False):
@@ -40,7 +47,7 @@ def run_refresh(settings, *, manual=False):
     server = str(settings.server_id)
     if not settings.identity_machine_id or not settings.catalog_verified or settings.personal_enabled:
         raise ValueError("Viewer resolution requires a verified binding with personal reporting disabled")
-    with closing(connect_db()) as conn, conn.cursor() as cur:
+    with closing(source.connect(settings, writer=True)) as conn, conn.cursor() as cur:
         cur.execute("SET statement_timeout='5s'")
         cur.execute("SET lock_timeout='1500ms'")
         cur.execute("SELECT pg_try_advisory_lock(hashtext('plexintel.viewer_sync'),hashtext(%s))", (server,))
@@ -74,7 +81,7 @@ def run_refresh(settings, *, manual=False):
         # No open transaction during network reads. Interrupted work can be retried.
         conn.commit()
         try:
-            evidence = collect(settings, read_local)
+            evidence = collect(settings)
             rows = reconcile(conn, *evidence)
             counts = dict(Counter(row.status for row in rows.values()))
             cur.execute("""UPDATE plexintel_analytics.viewer_refresh

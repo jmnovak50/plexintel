@@ -7,8 +7,9 @@ import re
 from psycopg2.extras import Json
 
 from api.services.tracearr_client import AnalyticsError
+from api.services.viewer_directory import label_proof
 
-# The membership table records actual source events, not guessed reference IDs.
+# Historical assessment only. Daily discovery uses current Plex shares.
 MEMBERS = """
  WITH evidence AS (
     SELECT DISTINCT s.username, s.source_user_id
@@ -80,6 +81,8 @@ def match(server, machine, people, roster, members, previous):
             status, why = 'ambiguous', 'multiple_accounts_or_sources'
         elif global_id and external != '1' and global_id != external:
             status, why = 'ambiguous', 'global_account_conflict'
+        elif sources and '_conflict' in sources[0]:
+            status, why = sources[0]['_conflict']
         elif not sources or not candidates:
             status, why = 'unresolved', 'missing_external_or_local_evidence'
         else:
@@ -93,13 +96,17 @@ def match(server, machine, people, roster, members, previous):
                 status, why = 'ambiguous', 'owner_conflict'
             else:
                 local = candidate
-                status, why = 'verified', ('owner_global' if external == '1' else 'external') + '_tautulli_membership'
+                status = 'verified'
+                why = row.get('_proof') or ('owner_global' if external == '1' else 'external') + '_tautulli_membership'
         result[account] = Link(machine, external, global_id, str(p.id), local, status, why)
     locals_used = Counter(v.local_id for v in result.values() if v.local_id is not None)
     for account, link in list(result.items()):
         old = previous.get(account)
         if link.local_id and locals_used[link.local_id] > 1:
             result[account] = replace(link, local_id=None, status='ambiguous', provenance='duplicate_local')
+        elif old and old.status == link.status == 'verified' and old == replace(link, provenance=old.provenance):
+            # Same local row and stable source IDs. A synchronized label edit is auditable.
+            continue
         elif old and old.status == 'changed':
             # Keep the initial reason stable across identical refreshes.
             result[account] = replace(link, status='changed', provenance=old.provenance)
@@ -179,9 +186,12 @@ def resolve(server, machine, people, rows):
 
 
 def load_labels(settings, people, read):
-    rows = read("""SELECT l.identity_id::text,l.account_id::text,l.external_id,l.global_id,l.machine_id,u.friendly_name
+    rows = read("""SELECT l.identity_id::text,l.account_id::text,l.external_id,l.global_id,l.machine_id,u.friendly_name,
+                          u.username,l.provenance
                    FROM plexintel_analytics.viewer_link l JOIN public.users u ON l.local_id=u.user_id
                    WHERE l.server_id=%s AND l.status='verified'
                    AND l.verified_at BETWEEN now() - interval '36 hours' AND now()""",
                 (str(settings.server_id),))
-    return resolve(settings.server_id, settings.identity_machine_id, people, rows)
+    # A local rename or label edit cannot silently change a verified label between refreshes.
+    valid = [row[:6] for row in rows if row[6] and row[7] == label_proof(row[6], row[5])]
+    return resolve(settings.server_id, settings.identity_machine_id, people, valid)

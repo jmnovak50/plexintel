@@ -1,4 +1,4 @@
-"""After user/session sync, reconcile one bound server. Dry run unless --apply."""
+"""After user sync, reconcile one bound server. Dry run unless --apply."""
 import argparse
 from collections import Counter
 
@@ -11,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
-    from api.services.watch_analytics import read_local
+    from api.services.viewer_directory import read
 
     settings = Settings.load()
     if args.apply:
@@ -21,9 +21,9 @@ def main():
             raise SystemExit(75)
         print("Applied", result["counts"])
         return
-    evidence = collect(settings, read_local)
+    evidence = collect(settings)
     # Even a rolled-back INSERT would advance the audit identity sequence.
-    old = previous_links(read_local(PREVIOUS, (str(settings.server_id),)))
+    old = previous_links(read(settings, PREVIOUS, (str(settings.server_id),)))
     rows = match(*evidence, old)
     print("Preview", dict(Counter(v.status for v in rows.values())))
 

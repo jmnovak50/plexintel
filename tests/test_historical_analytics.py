@@ -173,7 +173,8 @@ def test_requery_reauthorizes_refreshes_directory_and_handles_corrections(tmp_pa
     cfg = config(tmp_path, identity_machine_id="test", catalog_verified=True)
     versions = iter([[event()], [event(duration_ms=300000), event(3)], []])
     starts = []
-    directory = [(uid(2), uid(3), "123", None, "test", "Example")]
+    directory = [(uid(2), uid(3), "123", None, "test", "Example", "new",
+                  wa.viewer_directory.label_proof("new", "Example"))]
     actor = [(1, "test", True)]
 
     def handle(req):
@@ -213,6 +214,7 @@ def test_requery_reauthorizes_refreshes_directory_and_handles_corrections(tmp_pa
         return mock(settings, handle)
 
     with (patch.object(history, "cache", history.WindowCache()), patch.object(wa, "read_local", read),
+          patch.object(wa.viewer_directory, "read", lambda settings, *args: read(*args)),
           patch.object(wa, "Tracearr", source), patch.object(history, "PreparedSource", source),
           patch.object(tc.Settings, "load", return_value=cfg)):
         anyio.run(run)

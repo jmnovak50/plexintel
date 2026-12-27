@@ -370,7 +370,8 @@ def test_lifetime_and_arbitrary_comparison_both_routes(tmp_path):
 
     def read(sql, *args):
         if "viewer_link" in sql:
-            return [(uid(2), uid(3), "123", None, "test", "Example")]
+            return [(uid(2), uid(3), "123", None, "test", "Example", "new",
+                  wa.viewer_directory.label_proof("new", "Example"))]
         return [(1, "test", True)]
 
     async def run():
@@ -392,6 +393,7 @@ def test_lifetime_and_arbitrary_comparison_both_routes(tmp_path):
         return mock(settings, handle)
 
     with (patch.object(history, "cache", history.WindowCache()), patch.object(wa, "read_local", read),
+          patch.object(wa.viewer_directory, "read", lambda settings, *args: read(*args)),
           patch.object(wa, "Tracearr", source), patch.object(history, "PreparedSource", source),
           patch.object(tc.Settings, "load", return_value=config(tmp_path, identity_machine_id="test", catalog_verified=True))):
         anyio.run(run)

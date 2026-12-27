@@ -112,13 +112,13 @@ def test_new_evidence_prior_conflicts_and_same_name():
 
 def test_preview_never_opens_writer(monkeypatch, capsys):
     from scripts import reconcile_viewers as cli
-    from api.services import watch_analytics as wa
+    from api.services import viewer_directory as directory
     from types import SimpleNamespace
 
     monkeypatch.setattr(cli.Settings, 'load', lambda: SimpleNamespace(server_id=SERVER))
     monkeypatch.setattr(cli, 'collect', lambda *_: (SERVER, 'test', [person()], ROSTER, MEMBERS))
     monkeypatch.setattr(cli, 'run_refresh', lambda *_: pytest.fail('Writer opened'))
-    monkeypatch.setattr(wa, 'read_local', lambda *_: [])
+    monkeypatch.setattr(directory, "read", lambda *_: [])
     monkeypatch.setattr('sys.argv', ['reconcile_viewers'])
     cli.main()
     assert capsys.readouterr().out.strip() == "Preview {'verified': 1}"
@@ -132,4 +132,4 @@ def test_binding_mismatch_skips_directory(monkeypatch):
     monkeypatch.setattr(cli, 'tautulli_request', lambda *_a, **_kw: {'pms_identifier': 'other'})
     monkeypatch.setattr(cli, 'directory', lambda *_: pytest.fail('Wrong machine'))
     with pytest.raises(ValueError, match='binding'):
-        cli.collect(SimpleNamespace(identity_machine_id='test', catalog_verified=True), None)
+        cli.collect(SimpleNamespace(identity_machine_id='test', catalog_verified=True))

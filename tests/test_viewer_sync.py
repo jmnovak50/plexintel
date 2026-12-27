@@ -72,14 +72,14 @@ def test_sync_lifecycle_and_rollback(database, monkeypatch, caplog):
             conn.commit()
 
         calls = []
-        def collect(settings, reader):
+        def collect(settings):
             calls.append(1)
             assert sync.run_refresh(settings) == {'status': 'busy'}
             members = read(vi.MEMBERS)
             assert members == [(16, 'new', 'Example', [88])]
-            return SERVER, 'machine', [person()], ROSTER, members
+            return SERVER, 'machine', [person()], [dict(ROSTER[0], _proof=vi.label_proof('new','Example'))], members
 
-        monkeypatch.setattr(sync, 'connect_db', database)
+        monkeypatch.setattr(sync.source, 'connect', lambda settings, writer: database())
         monkeypatch.setattr(sync, 'collect', collect)
         assert sync.run_refresh(SETTINGS)['status'] == 'no_recent_sync'
         daily(4)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from hashlib import sha256
 import logging
 import re
@@ -31,6 +32,7 @@ from pydantic import (
 
 from api.db.connection import get_database_url
 from api.services import historical_windows as history
+from api.services import viewer_directory
 from api.services.viewer_identity import load_labels
 from api.services.mcp_auth import MCPAuthContext
 from api.services.tracearr_client import (
@@ -667,7 +669,7 @@ async def build_report(actor, query, now, settings, *, prepared_only=False):
         if need_labels and query.scope == "server" and settings.identity_machine_id:
             directory = await provider.directory()
             resolved = await anyio.to_thread.run_sync(
-                load_labels, settings, directory, read_local, abandon_on_cancel=True
+                load_labels, settings, directory, partial(viewer_directory.read, settings), abandon_on_cancel=True
             )
         if query.viewer:
             matches = [k for k, (_, name) in resolved.items() if name.casefold() == query.viewer.casefold()]
