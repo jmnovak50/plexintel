@@ -21,7 +21,7 @@ again, call a separate poster tool or repeat a rendered report in the assistant 
 
 Pass an existing `get_watch_statistics` input object under `query`. Only explicit server
 requests use server scope. Authorization checks the mapped JWT user and current administrator
-status before contacting Tracearr. Personal and named reporting stay disabled. Never retry a
+status before contacting Tracearr. Self and legacy named scopes stay disabled. Only a server administrator can use a verified `viewer` filter. Never retry a
 denial as a server request or rebuild totals from legacy history.
 
 ```json
@@ -69,13 +69,20 @@ denial as a server request or rebuild totals from legacy history.
   decimal places. Durations represent recorded milliseconds. Average engagement is a
   fraction. Its difference displays in percentage points and the service supplies the
   relative change in percent units. Missing data, undefined changes, unknown runtime
-  coverage and open plays retain distinct indicators. Viewer labels are local to a
-  report. Do not equate those labels across calls.
-* Existing bounds apply to the complete analytical query, including comparisons.
-  They include 31 days per window, 2,000 history rows, 25 upstream requests, 12 seconds,
-  a maximum of five breakdowns with at most 100 groups each in the result and the
-  configured rate and concurrency safeguards. The visual response also has a 128 KiB
-  structured payload ceiling. Reduce the selection if it exceeds the budget.
+  coverage and open plays retain distinct indicators. Only verified friendly names
+  appear for authorized admins. Never equate unmapped numbers across reports.
+* The dashboard and each section accept `duration_format`. The default `human`
+  displays 13h 23m. Other choices are `hms`, `minutes`, `decimal_hours`, `days`
+  and `exact` (milliseconds). The service sorts numerically before display rounding.
+* The [historical guide](historical-analytics.md) covers lifetime, comparisons,
+  viewer rankings and natural language examples. The same execution protections
+  apply to both tools. Five breakdowns and 100 displayed groups per breakdown
+  are supported within a 128 KiB structured response. For `watch-preparing/1`, show the
+  preparation state and let a capable widget retrieve the report. The SDK
+  calls only `show_watch_statistics` with `prepared_only:true` through the
+  host. Preserve the query and presentation. Never send rows or a report ID.
+  With no negotiated tool support, repeat the original request manually after
+  a few minutes. See [host behavior](historical-analytics.md#host-behavior).
 
 ### Predictive recommendations
 
@@ -413,13 +420,27 @@ the host version and test each host independently on desktop and mobile.
 
 5. On each host, use a signed-in administrator to compare server-wide 72-hour
    totals with the authorized data tool over identical exact boundaries. Check daily
-   watch time, viewer ranks, a platform-to-device follow-up and an explicit 32-day
-   denial. Verify ordinary users cannot access the same report.
+   watch time, viewer ranks, a platform-to-device follow-up and a 32-day query
+   within the resource budgets. Verify ordinary users cannot access the same
+   report and personal analytics remain disabled.
 6. Verify 25 eligible movies, unchanged scores, lazy posters and a single widget.
    Add summaries, switch to cards and expand evidence for the first rank. Check
    mobile wrapping, the visible count and client behavior for a 250-item request.
 
-Publish the approved release to GitHub first. Verify the exact commit on
+7. Ask “Show server-wide lifetime watch time by month and a viewer leaderboard.”
+   For a cold preparation, record the negotiated host capabilities, status,
+   automatic retrieval or manual fallback, and whether host approval is required.
+   Check Stop checking and retry. Change to year to date, then use a custom range.
+   Confirm no stale rows survive replacement or denial. Compare the exact same
+   intervals and record the observation times. Do not capture private payloads.
+
+Follow the [historical release and recovery procedure](historical-analytics.md#release-and-recovery)
+for the 17-tool historical release, including the optional viewer migration.
+
+### Earlier rollout from 15 to 17 tools
+
+The following file list and rollback target apply only to the original
+dashboard and recommendation rollout. Publish the approved release to GitHub first. Verify the exact commit on
 GitHub's `main` with a fresh remote check. Rebuild and compare the widget
 from that commit on Birch. After deployment approval, check Acorn for revision
 and file drift, including the previously deployed analytics and presentation overlay. Preserve
