@@ -12,6 +12,7 @@ COLUMNS = (
     "media_type", "username", "title", "episode_title", "season_number",
     "episode_number", "friendly_name", "show_rating_key",
 ) + PLAYBACK_FIELDS
+GROUP_UPDATES = ("played_duration", "percent_complete", "watched_at", "show_rating_key")
 
 
 def integer(value):
@@ -107,7 +108,7 @@ def persist_grouped_history(conn, cursor, rows, *, source_grouping, raise_on_err
         raise ValueError("Model-facing history requires grouping=1")
     columns = COLUMNS[:13]
     # Exactly the four fields updated by the pre-enhancement implementation.
-    mutable = ("played_duration", "percent_complete", "watched_at", "show_rating_key")
+    mutable = GROUP_UPDATES
     stats = dict(inserted=0, updated=0, unchanged=0, skipped=0, failed=0)
     for row in rows:
         mapped = map_history(row)
@@ -206,4 +207,86 @@ def iter_history_pages(fetch, *, grouping, after=None, before=None, page_size=10
         if start == total:
             return
         # Servers can cap page size below the requested size.
+
+
+def complete_group_pages(fetch, references):
+    """Read full resume groups. Applying a calendar bound here would discard members."""
+    references = sorted(set(references))
+    for index in range(0, len(references), 50):
+        batch = ','.join(map(str, references[index:index + 50]))
+        yield from iter_history_pages(fetch, grouping=1, reference_id=batch, page_size=1000)
+
+
+class UnresolvedGroup(ValueError):
+    """Only fixed reason codes may be emitted into collector metrics."""
+
+
+def _group_identity(row, mapped):
+    ref = integer(row.get("reference_id")) if mapped else None
+    members = group_members(row)
+    if not ref or ref < 0 or not members or not mapped[0]["username"]:
+        raise UnresolvedGroup("invalid_group")
+    values = mapped[0]
+    if any(integer(row[k]) != values["watch_id"] for k in ("id", "row_id", "watch_id")
+           if row.get(k) is not None):
+        raise UnresolvedGroup("ambiguous_watch_id")
+    identity = (values["watch_id"], values["rating_key"], values["username"])
+    return ref, identity, set(members), values
+
+
+def reconcile_groups(cursor, discovery, fetch, metrics):
+    """Window values can avoid a write, but only an unbounded group can supply one."""
+    candidates = {}
+    seen_members = set()
+    for row in discovery:
+        mapped = map_history(row)
+        if not mapped:
+            metrics["discovery_skipped"] += 1
+            continue
+        ref, identity, members, values = _group_identity(row, mapped)
+        if ref in candidates or seen_members.intersection(members):
+            raise UnresolvedGroup("ambiguous_discovery")
+        seen_members.update(members)
+        candidates[ref] = (identity, members, values)
+    if not candidates:
+        return []
+
+    cursor.execute(
+        "SELECT watch_id, rating_key, username, played_duration, percent_complete, watched_at, "
+        "show_rating_key FROM public.watch_history WHERE watch_id = ANY(%s)",
+        ([identity[0] for identity, _, _ in candidates.values()],),
+    )
+    stored = {row[0]: row for row in cursor.fetchall()}
+    needed = {}
+    for ref, (identity, members, values) in candidates.items():
+        existing = stored.get(identity[0])
+        if existing and existing[:3] != identity:
+            raise UnresolvedGroup("stored_identity_conflict")
+        # A missing starting segment can conceal a correction even when the
+        # window values happen to match a previously truncated record.
+        if ref in members and existing == identity + tuple(values[k] for k in GROUP_UPDATES):
+            metrics["discovery_unchanged"] += 1
+            continue
+        needed[ref] = (identity, members)
+
+    metrics["groups_requested"] = len(needed)
+    verified = {}
+    for page in complete_group_pages(fetch, needed):
+        for row in page:
+            ref, identity, members, values = _group_identity(row, map_history(row))
+            if ref not in needed or ref in verified or needed[ref][0] != identity:
+                raise UnresolvedGroup("group_identity_conflict")
+            if (ref not in members or not members.issuperset(needed[ref][1])
+                    or seen_members.intersection(members) != needed[ref][1]):
+                raise UnresolvedGroup("group_membership_conflict")
+            if (values["watched_at"] is None or values["played_duration"] is None
+                    or values["played_duration"] < 0 or values["percent_complete"] is None
+                    or isinstance(row.get("percent_complete"), bool)
+                    or not 0 <= values["percent_complete"] <= 100):
+                raise UnresolvedGroup("invalid_playback")
+            seen_members.update(members)
+            verified[ref] = row
+    if verified.keys() != needed.keys():
+        raise UnresolvedGroup("missing_group")
+    return [verified[ref] for ref in needed]
 

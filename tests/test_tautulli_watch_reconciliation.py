@@ -32,6 +32,9 @@ class FakeWatchCursor:
     def fetchone(self):
         return (self.local_count,)
 
+    def fetchall(self):
+        return []
+
 
 class FakeWatchConnection:
     def __init__(self):
@@ -175,9 +178,13 @@ class TautulliWatchReconciliationTests(unittest.TestCase):
         conn = FakeWatchConnection()
         cursor = FakeWatchCursor()
         cursor.local_count = datetime(2026, 10, 20)
+        row = dict(id=100, rating_key=500, user='fixture', reference_id=100, group_ids='100',
+                   group_count=1, date=1700000000, play_duration=500, percent_complete=70)
         with patch.object(tautulli_sync, "fetch_watch_history_pages", return_value={
-            "ok": True, "rows": [{"id": "100", "rating_key": "500"}],
-        }) as fetch, patch.object(tautulli_sync, "store_watch_history", return_value={}) as store:
+            "ok": True, "rows": [row],
+        }) as fetch, patch.object(tautulli_sync, "fetch_tautulli_data", return_value={
+            "data": [row], "recordsFiltered": 1,
+        }), patch.object(tautulli_sync, "store_watch_history", return_value={}) as store:
             self.assertTrue(tautulli_sync.sync_new_watch_history(conn, cursor))
         fetch.assert_called_once_with(after_ts="2026-09-19")
         store.assert_called_once()
@@ -385,3 +392,41 @@ class WatchHistoryMetricsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_complete_lookup_batches_and_pages_without_window():
+    from api.services.watch_history_sync import complete_group_pages
+
+    calls = []
+
+    def fetch(command, params):
+        calls.append(params)
+        assert command == 'get_history' and params['grouping'] == 1 and not params['include_activity']
+        assert 'after' not in params and 'before' not in params
+        refs = list(map(int, params['reference_id'].split(',')))
+        start = params['start']
+        return dict(recordsFiltered=len(refs),
+                    data=[dict(id=i, rating_key=500) for i in refs[start:start + 30]])
+
+    pages = list(complete_group_pages(fetch, [*range(1, 52), 51]))
+    assert [len(page) for page in pages] == [30, 20, 1]
+    assert [p['start'] for p in calls] == [0, 30, 0]
+    assert [r['id'] for page in pages for r in page] == list(range(1, 52))
+
+
+def test_failure_in_second_batch_prevents_any_group_write(capsys):
+    from datetime import datetime
+
+    conn, cursor = FakeWatchConnection(), FakeWatchCursor()
+    cursor.local_count = datetime(2026, 12, 27)
+    rows = [dict(id=i, rating_key=500, user='synthetic', reference_id=i, group_ids=str(i),
+                 group_count=1, date=1798000000, play_duration=500, percent_complete=75)
+            for i in range(1, 52)]
+    pages = [dict(data=batch, recordsFiltered=len(batch)) for batch in (rows, rows[:50], [])]
+    with patch.object(tautulli_sync, 'fetch_tautulli_data', side_effect=pages), \
+            patch.object(tautulli_sync, 'store_watch_history') as store:
+        assert not tautulli_sync.sync_new_watch_history(conn, cursor)
+    store.assert_not_called()
+    assert conn.rollback_count == 1 and not conn.commit_count
+    output = capsys.readouterr().out
+    assert 'missing_group' in output and '"pages": 3' in output and 'synthetic' not in output

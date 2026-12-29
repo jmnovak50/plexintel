@@ -17,7 +17,22 @@ pins `grouping=1`, matching the installed setting verified during review. Ordina
 upstream corrections to a grouped event can still update its aggregate duration;
 individual raw durations never reach this writer. Replaying the identical grouped
 response makes no physical update. There is no metadata-only history rewrite or
-history deletion. A user/media identity mismatch is skipped rather than reassigned.
+history deletion. The writer never reassigns a watch ID to another viewer or title.
+
+Incremental collection uses the calendar window only for discovery. Tautulli
+can filter individual segments before summing a resumed play. A single database
+read identifies unchanged rows that still include the starting reference.
+They need no write. New rows, apparent changes and groups missing the reference
+segment require a second grouped lookup without date bounds, using the same
+50-reference batches as session ingestion. A reference identifies the group
+for retrieval. The returned watch ID remains the persistence key.
+
+Before writing, the collector checks the reference, watch ID, viewer and media,
+the full membership count and inclusion of all discovered segments, and the
+playback values. Conflicting or unresolved lookups fail the incremental history
+transaction and log a reason code. A complete group can correct a duration in
+either direction. A new representative ID after a resume does not authorize
+deleting or merging a previous grouped row.
 
 ```mermaid
 erDiagram
@@ -162,8 +177,10 @@ or tied timestamps can still shift boundaries. Quiet windows and safe repeats
 remain necessary. Grouped history reconciliation remains the existing configurable
 30-day window (plus date rounding), not a promise of arbitrarily old corrections.
 
-Grouped metrics report pages/API requests, rows, outcomes, watermark/fetch/
-persistence/total seconds and commit/failure status. Raw modes report page,
+Grouped metrics report total pages/API requests, discovery rows, outcomes,
+watermark/fetch/persistence/total seconds and commit/failure status. Incremental
+metrics also identify unchanged and skipped discovery rows, groups requested,
+group pages and reconciliation time. Raw modes report page,
 insert/update/unchanged/skipped/failed, association, purge and error counts plus
 total seconds, attempts/retries, reason counters and current global unlinked counts.
 No source payloads/IP values are logged. One connection-level PostgreSQL advisory

@@ -616,6 +616,7 @@ def purge_deleted_watch_history(cursor, upstream_watch_ids):
 def sync_new_watch_history(conn, cursor):
     """Reconcile recent events without treating upstream absence as a deletion."""
     from datetime import timedelta
+    from api.services.watch_history_sync import UnresolvedGroup, reconcile_groups
     started = time.monotonic()
     cursor.execute("SELECT MAX(watched_at) FROM watch_history")
     latest = cursor.fetchone()[0]
@@ -628,6 +629,7 @@ def sync_new_watch_history(conn, cursor):
     metrics = {
         **result.get("metrics", {}), "rows": len(result["rows"]),
         "window_days": days, "watermark_seconds": round(watermark_seconds, 4),
+        "groups_requested": 0, "group_pages": 0, "discovery_unchanged": 0, "discovery_skipped": 0,
     }
 
     def report(status, stats=None):
@@ -640,9 +642,28 @@ def sync_new_watch_history(conn, cursor):
         report("fetch_failed")
         print("Watch history synchronization failed: incomplete upstream history")
         return False
+    rows = result["rows"]
+    if after is not None:
+        reconciliation_started = time.monotonic()
+
+        def fetch_groups(endpoint, params):
+            metrics["group_pages"] += 1
+            metrics["pages"] = metrics.get("pages", 0) + 1
+            return fetch_tautulli_data(endpoint, params)
+
+        try:
+            rows = reconcile_groups(cursor, rows, fetch_groups, metrics)
+        except Exception as exc:
+            conn.rollback()
+            metrics["unresolved"] = str(exc) if isinstance(exc, UnresolvedGroup) else "group_lookup_failed"
+            report("reconciliation_failed")
+            return False
+        metrics["reconciliation_seconds"] = round(time.monotonic() - reconciliation_started, 4)
     persistence_started = time.monotonic()
     try:
-        stats = store_watch_history(conn, cursor, result["rows"], source_grouping=1, raise_on_error=True)
+        stats = store_watch_history(conn, cursor, rows, source_grouping=1, raise_on_error=True)
+        for field in ("unchanged", "skipped"):
+            stats[field] = stats.get(field, 0) + metrics["discovery_" + field]
         conn.commit()
     except Exception:
         conn.rollback()

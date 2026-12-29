@@ -6,7 +6,7 @@ from collections import Counter
 import time
 
 from api.services.watch_history_sync import (
-    PLAYBACK_FIELDS, HistoryPaginationError, group_members, integer, iter_history_pages, map_history, text, utc,
+    PLAYBACK_FIELDS, HistoryPaginationError, complete_group_pages, group_members, integer, iter_history_pages, map_history, text, utc,
 )
 
 SESSION_COLUMNS = (
@@ -253,10 +253,9 @@ def ingest_sessions(conn, *, dry_run=False, since=None, until=None, page_size=10
                         stats = persist_sessions(cur, selected, dry_run=dry_run, reasons=page_reasons)
                         linked = 0
                         if not dry_run:
-                            references = sorted({integer(r.get('reference_id')) for r in selected if integer(r.get('reference_id')) is not None})
-                            for index in range(0, len(references), 50):
-                                for groups in iter_history_pages(fetch, grouping=1, reference_id=','.join(map(str, references[index:index+50])), page_size=1000):
-                                    linked += reconcile_memberships(cur, groups, reasons=page_links)
+                            references = {integer(r.get('reference_id')) for r in selected if integer(r.get('reference_id')) is not None}
+                            for groups in complete_group_pages(fetch, references):
+                                linked += reconcile_memberships(cur, groups, reasons=page_links)
                             conn.commit()
                         for key, count in stats.items():
                             totals[key] += count

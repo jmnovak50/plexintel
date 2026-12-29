@@ -497,3 +497,117 @@ def test_incremental_window_is_configurable_and_unlinked_reasons_are_safe(databa
     assert stats['unlinked_reasons']=={'missing_source_reference':1}
     assert captured[0]['after']==(datetime.now(timezone.utc)-timedelta(days=8)).strftime('%Y-%m-%d')
     assert '192.0.2.' not in capsys.readouterr().out
+
+
+def test_incremental_window_never_supplies_playback_values(database, monkeypatch):
+    """Synthetic groups reproduce the December boundary, including two losses on 17452."""
+    from collections import Counter
+    from unittest.mock import Mock
+    import fetch_tautulli_data as collector
+    from api.predictive.contracts import specification, watch_text
+    from api.predictive.prepare import refresh_vector
+
+    admin, _, _ = database
+    cases = {
+        17415: ([141, 908, 240], 100),
+        17428: ([125, 1951], 97),
+        17441: ([160, 926, 227, 1924, 3986], 100),
+        17452: ([315, 1539, 520], 100),
+    }
+
+    def group(i, offset=0):
+        durations, percent = cases[i]
+        ids = list(range(i - len(durations) + 1, i + 1))
+        return event(i, reference_id=ids[0], group_count=len(ids[offset:]),
+                     group_ids=','.join(map(str, ids[offset:])), play_duration=sum(durations[offset:]),
+                     percent_complete=percent, rating_key=i + 10000)
+
+    full = {i: group(i) for i in cases}
+    window = list(full.values())
+    requests = []
+
+    def fetch(command, params):
+        assert command == 'get_history' and params['grouping'] == 1
+        requests.append(params)
+        if 'after' in params:
+            rows = window
+        else:
+            assert 'before' not in params
+            refs = set(params['reference_id'].split(','))
+            rows = [r for r in full.values() if str(r['reference_id']) in refs]
+        return dict(recordsFiltered=len(rows), data=rows)
+
+    monkeypatch.setattr(collector, 'fetch_tautulli_data', fetch)
+
+    def sync():
+        requests.clear()
+        with admin.cursor() as cur:
+            assert collector.sync_new_watch_history(admin, cur)
+            cur.execute('SELECT watch_id,played_duration,percent_complete,xmin::text FROM watch_history '
+                        'WHERE watch_id=ANY(%s)', (list(cases),))
+            return {i: (seconds, pct, version) for i, seconds, pct, version in cur.fetchall()}
+
+    initial = sync()
+    assert len(requests) == 2
+    assert [initial[i][0] for i in cases] == [1289, 2076, 7223, 2374]
+    assert sync() == initial and len(requests) == 1
+    window = [group(i, skip) for i, skip in zip(cases, (1, 1, 3, 1))]
+    assert [r['play_duration'] for r in window] == [1148, 1951, 5910, 2059]
+    assert sync() == initial and len(requests) == 2
+    window = [group(17452, 2)]
+    assert window[0]['play_duration'] == 520
+    current = sync()
+    assert current == initial
+
+    # The real reuse path must never call inference for this unchanged input.
+    encoder = Mock()
+    encoder.embed.return_value = [1.] + [0.] * 767
+    pending = Mock()
+    pending.get.return_value = (None, 'missing')
+    spec = specification({'digest': 'fixture'})
+    def prepare(row, old):
+        source = dict(played_seconds=row[0], percent_complete=row[1])
+        return refresh_vector(spec, 'watch', '17452', source, watch_text(source, {'title': 'fixture'}),
+                              old, encoder, Counter(), pending=pending)
+    published = prepare(initial[17452], {})
+    reused = prepare(current[17452], {'17452': dict(provenance=published, embedding=published['embedding'])})
+    assert reused['input_hash'] == published['input_hash']
+    encoder.embed.assert_called_once()
+
+    # An actual correction can reduce the duration and change completion.
+    full[17452] = dict(full[17452], play_duration=2100, percent_complete=91)
+    assert sync()[17452][:2] == (2100, 91)
+    # An already clipped row matching the discovery result still needs verification.
+    with admin.cursor() as cur:
+        cur.execute('UPDATE watch_history SET played_duration=520, percent_complete=100 WHERE watch_id=17452')
+    assert sync()[17452][:2] == (2100, 91)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'timeout', 'duplicate', 'wrong_user', 'wrong_title',
+                                   'wrong_ref', 'bad_count', 'lost_member', 'bad_value', 'missing_root'])
+def test_incremental_unresolved_group_preserves_history(database, monkeypatch, fault, capsys):
+    import fetch_tautulli_data as collector
+    admin, _, _ = database
+    discovery = event(100, reference_id=98, group_ids='99,100', group_count=2)
+    full = dict(discovery, group_ids='98,99,100', group_count=3, play_duration=1500)
+    faults = {
+        'missing': [], 'duplicate': [full, full], 'wrong_user': [dict(full, user='private-name')],
+        'wrong_title': [dict(full, rating_key=99)], 'wrong_ref': [dict(full, reference_id=88)],
+        'bad_count': [dict(full, group_count=1)], 'lost_member': [dict(full, group_ids='98,100', group_count=2)],
+        'bad_value': [dict(full, percent_complete=None)], 'missing_root': [discovery],
+    }
+
+    def fetch(command, params):
+        if 'after' in params:
+            return dict(data=[discovery], recordsFiltered=1)
+        if fault == 'timeout':
+            raise TimeoutError('private-name')
+        return dict(data=faults[fault], recordsFiltered=len(faults[fault]))
+
+    monkeypatch.setattr(collector, 'fetch_tautulli_data', fetch)
+    with admin.cursor() as cur:
+        assert not collector.sync_new_watch_history(admin, cur)
+        cur.execute('SELECT played_duration,percent_complete FROM watch_history WHERE watch_id=100')
+        assert cur.fetchone() == (1800, 75)
+    out = capsys.readouterr().out
+    assert 'reconciliation_failed' in out and 'private-name' not in out
