@@ -11,19 +11,18 @@ This is isolation of data acquisition, not a change to predictive behavior.
 
 The legacy writer continues updating only `played_duration`, `percent_complete`,
 `watched_at`, and `show_rating_key` on conflict, as before this enhancement. All
-other existing history values/relationships are retained. It now requires explicit
+other columns of the current row are retained. It now requires explicit
 `source_grouping=1` and valid, complete `group_ids`/`group_count`; the HTTP path
 pins `grouping=1`, matching the installed setting verified during review. Ordinary
 upstream corrections to a grouped event can still update its aggregate duration;
 individual raw durations never reach this writer. Replaying the identical grouped
-response makes no physical update. There is no metadata-only history rewrite or
-history deletion. The writer never reassigns a watch ID to another viewer or title.
+response with current links and no superseded IDs makes no physical update. The writer never reassigns a watch ID to another viewer or title.
 
 Incremental collection uses the calendar window only for discovery. Tautulli
 can filter individual segments before summing a resumed play. A single database
 read identifies unchanged rows that still include the starting reference.
-They need no write. New rows, apparent changes and groups missing the reference
-segment require a second grouped lookup without date bounds, using the same
+A second live watch ID among the members overrides this shortcut. New rows,
+apparent changes and groups missing the reference segment require a second grouped lookup without date bounds, using the same
 50-reference batches as session ingestion. A reference identifies the group
 for retrieval. The returned watch ID remains the persistence key.
 
@@ -31,8 +30,36 @@ Before writing, the collector checks the reference, watch ID, viewer and media,
 the full membership count and inclusion of all discovered segments, and the
 playback values. Conflicting or unresolved lookups fail the incremental history
 transaction and log a reason code. A complete group can correct a duration in
-either direction. A new representative ID after a resume does not authorize
-deleting or merging a previous grouped row.
+either direction. A representative change alone never authorizes retirement.
+
+### Resume groups and recovery
+
+Both full and incremental collectors pass complete responses through
+`apply_current_groups`. It checks the disjoint membership partition, stored
+identities and all affected session links. A candidate older ID must itself be
+an explicit member of another current group for that viewer and Plex key.
+A new ID for an existing viewer/title pair triggers an extra completeness
+check even when no supersession is apparent. Ungrouped, unbounded reference
+pages must independently reproduce the member set, identities and played
+seconds. A separate rewatch has its own membership and remains independent.
+
+Within a single caller-owned transaction, the collector locks history, sessions,
+links and watch vectors against conflicting writers. Before replacing anything
+it writes a private SHA-256-named JSON file under
+`.secrets/watch-history-archive/`, syncs it and verifies the bytes. The file
+holds the prior history and vector rows, link keys and complete replacement
+membership. Restrict access to the runtime owner. Keep these files in protected
+backups. Never publish them, log their contents or prune them as temporary logs.
+
+The writer upserts the complete representative, moves or adds verified links
+for existing raw sessions, checks for residual references, then removes only
+superseded vectors and grouped rows. Raw sessions remain intact. A conflict,
+incomplete source, unavailable archive or interrupted transaction preserves the
+prior database state. An archive can outlive a rollback. Check the committed
+state before retrying. The session-only writer retains its restricted privileges.
+
+For one-time repair and restoration checks see
+[the operational runbook](pipeline-log-recovery.md#grouped-playback-recovery).
 
 ```mermaid
 erDiagram

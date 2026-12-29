@@ -363,9 +363,10 @@ def store_directors(conn, cursor, rating_key, directors):
 # ✅ Store watch history in PostgreSQL
 def store_watch_history(conn, cursor, watch_history, *, source_grouping, raise_on_error=True):
     """Only explicitly grouped responses may reach the model-facing writer."""
-    from api.services.watch_history_sync import persist_grouped_history
-    return persist_grouped_history(conn, cursor, watch_history,
-                                   source_grouping=source_grouping, raise_on_error=raise_on_error)
+    from api.services.watch_history_sync import apply_current_groups
+    if source_grouping != 1 or not raise_on_error:
+        raise ValueError("Grouped reconciliation requires atomic grouped writes")
+    return apply_current_groups(conn, cursor, watch_history, fetch_tautulli_data)
 
 #def fetch_existing_library_data(cursor):
 #    query = "SELECT rating_key, title FROM library WHERE media_type = 'show'"

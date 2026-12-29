@@ -55,3 +55,50 @@ Actual run 327 predates retained files; its completed titles are recovered from
 durable checkpoints on the pipeline page. Resuming through the existing manual
 Run pipeline action reuses completed stages and proceeds through the existing
 training, scoring, quality and publication gates.
+
+## Grouped playback recovery
+
+A daily collector may replace a grouped ID when Tautulli resumes a chain.
+Confirm against both complete grouped and ungrouped history with activity
+excluded. Compare explicit member sets, viewer and media keys, summed seconds,
+playhead, timestamps, links and vector coverage. A bounded discovery response
+cannot prove supersession or supply a replacement duration. Leave uncertain
+timestamps unknown. See [the collector contract](watch-history-playback.md#resume-groups-and-recovery).
+
+1. Before a coordinated historical correction, hold the shared pipeline lock,
+   verify the scheduled slot, active processes and run records, quiesce readers
+   and independent writers, then take the predictive writer and session-ingest
+   advisory locks. Keep existing schedule settings. Do not launch a separate
+   lock-taking wrapper inside its own lock.
+2. Preserve a private full database dump, role/grant inventory, active model
+   file and configuration, pending results and a separate pre-repair predictor
+   backup. Hash and test the dump in a clean matching PostgreSQL cluster with
+   the same extensions. Compare ordered table fingerprints, membership and
+   vector lineage. Run the predictor verifier with the isolated model file.
+   Never let a test restore follow a live model path.
+3. Rehearse the precise write set, rollback and replay. Refresh the entire
+   source and verify preimages again under the execution guards. Commit the
+   validated history, membership and corresponding vector retirements together.
+   Never remove raw sessions or rely on a cascading membership delete.
+4. Pass the file lock to the normal manual pipeline controller. Release the
+   maintenance writer lock before its child acquires that lock. Keep consumers
+   isolated until source parity, incumbent replacement, stage status, model,
+   feature, recommendation and SHAP checks pass. Record the run ID. Review
+   statistical warnings independently of source integrity. Check normal
+   scheduled operation and API/MCP health on release.
+5. If interrupted, verify the actual commit outcome first. An uncommitted
+   transaction rolls back. For a committed replacement inspect the owner-only
+   archive and recompute its filename digest. Its `before` entries are triples
+   of grouped row, optional vector row and prior segment link keys. In a
+   disposable restore, decode the first two with `jsonb_populate_record` against
+   the respective table types. Compare keys, lineage and all prior references
+   before any approved inverse. Restore parents before links. Preserve later
+   independent activity and isolate any conflict for review.
+6. For coordinated rollback, restore the verified full preimage and matching
+   checksum-addressed model to a fresh protected target. Reconcile intervening
+   activity, restore grants and verify all fingerprints and application checks
+   before controlled cutover. The ordinary rolling predictor archive excludes
+   source history and pending results and may already reflect a retirement.
+   Never use it alone to undo source changes. For a committed publication with
+   incomplete verification, run read-only verification first. Do not refit
+   automatically or change acceptance policies.

@@ -611,3 +611,130 @@ def test_incremental_unresolved_group_preserves_history(database, monkeypatch, f
         assert cur.fetchone() == (1800, 75)
     out = capsys.readouterr().out
     assert 'reconciliation_failed' in out and 'private-name' not in out
+
+
+@pytest.mark.parametrize('failure', ['none', 'incomplete', 'wrong_owner', 'lost_link', 'archive', 'interrupted'])
+def test_representative_replacement_is_atomic_and_replayable(database, monkeypatch, tmp_path, failure):
+    import json
+    import hashlib
+    import fetch_tautulli_data as collector
+
+    admin, _, _ = database
+    archive = tmp_path / 'archive'
+    monkeypatch.setattr(grouped, 'ARCHIVE', archive)
+    with admin.cursor() as cur:
+        cur.execute("""INSERT INTO watch_embeddings VALUES (200, ARRAY[2.0]);
+            INSERT INTO watch_sessions(source_event_id,source_reference_id,username,rating_key)
+            VALUES (100,100,'fixture',500),(101,100,'fixture',500);
+            INSERT INTO watch_session_memberships VALUES (100,100);
+            INSERT INTO watch_history(watch_id,username,rating_key,played_duration)
+            VALUES (99,'fixture',500,1800)""")
+    admin.commit()
+    old = event(100, reference_id=100, play_duration=1800)
+    latest = event(101, reference_id=100, play_duration=300)
+    full = dict(latest, group_ids='100,101', group_count=2, play_duration=2100)
+    raw = [old, latest]
+
+    def fetch(command, params):
+        if 'after' in params:
+            rows = [latest]
+        elif params['grouping'] == 0:
+            assert params['reference_id'] == '100'
+            rows = raw
+        else:
+            rows = [full]
+        return dict(data=rows, recordsFiltered=len(rows))
+
+    monkeypatch.setattr(collector, 'fetch_tautulli_data', fetch)
+    with admin.cursor() as cur:
+        if failure != 'none':
+            with monkeypatch.context() as patch:
+                if failure == 'incomplete':
+                    raw.pop()
+                if failure == 'wrong_owner':
+                    raw[0] = dict(old, user='different')
+                if failure == 'lost_link':
+                    cur.execute("""INSERT INTO watch_sessions(source_event_id,username,rating_key)
+                        VALUES (102,'fixture',500); INSERT INTO watch_session_memberships VALUES (100,102)""")
+                if failure == 'archive':
+                    def failed_sync(fd):
+                        raise OSError('fixture archive failure')
+                    patch.setattr(grouped.os, 'fsync', failed_sync)
+                if failure == 'interrupted':
+                    original = grouped.apply_current_groups
+
+                    def interrupt(*args):
+                        original(*args)
+                        raise RuntimeError('interrupted before commit')
+
+                    patch.setattr(grouped, 'apply_current_groups', interrupt)
+                assert not collector.sync_new_watch_history(admin, cur)
+            raw[:] = [old, latest]
+            cur.execute("SELECT watch_id FROM watch_history ORDER BY watch_id")
+            assert cur.fetchall() == [(99,), (100,), (200,)]
+            cur.execute("SELECT watch_id FROM watch_embeddings ORDER BY watch_id")
+            assert cur.fetchall() == [(100,), (200,)]
+            cur.execute("SELECT watch_id,source_event_id FROM watch_session_memberships")
+            assert cur.fetchall() == [(100,100)]
+        for _ in range(2):
+            assert collector.sync_new_watch_history(admin, cur)
+            cur.execute("SELECT watch_id,played_duration FROM watch_history ORDER BY watch_id")
+            assert cur.fetchall() == [(99,1800), (101,2100), (200,250)]
+            cur.execute("SELECT watch_id FROM watch_embeddings")
+            assert cur.fetchall() == [(200,)]
+            cur.execute("SELECT watch_id,source_event_id FROM watch_session_memberships ORDER BY 2")
+            assert cur.fetchall() == [(101,100),(101,101)]
+        path, = archive.glob('*.json')
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == path.stem
+        before, = json.loads(path.read_bytes())['before']
+        assert before[0]['watch_id'] == before[1]['watch_id'] == 100
+        assert before[2] == [100]
+        # A second representative may be an earlier member of this same chain.
+        raw[1] = dict(latest, play_duration=100)
+        full.update(id=100, row_id=100, play_duration=1900)
+        latest = full
+        assert collector.sync_new_watch_history(admin, cur)
+        cur.execute('SELECT watch_id,played_duration FROM watch_history WHERE watch_id IN (100,101)')
+        assert cur.fetchall() == [(100,1900)]
+
+
+def test_unchanged_representative_with_live_member_is_rechecked(database, monkeypatch, tmp_path):
+    import fetch_tautulli_data as collector
+    admin, _, _ = database
+    monkeypatch.setattr(grouped, 'ARCHIVE', tmp_path / 'archive')
+    row = history_group(reference_id=100)
+    raw = [event(i, reference_id=100) for i in [100,101]]
+
+    def fetch(command, params):
+        rows = [row] if params['grouping'] else raw
+        return dict(data=rows, recordsFiltered=len(rows))
+
+    monkeypatch.setattr(collector, 'fetch_tautulli_data', fetch)
+    with admin.cursor() as cur:
+        cur.execute("INSERT INTO watch_history(watch_id,username,rating_key) VALUES (101,'fixture',500)")
+        cur.execute("UPDATE watch_history SET watched_at=%s WHERE watch_id=100",
+                    (grouped.map_history(row)[0]['watched_at'],))
+        admin.commit()
+        assert collector.sync_new_watch_history(admin, cur)
+        cur.execute("SELECT watch_id FROM watch_history ORDER BY watch_id")
+        assert cur.fetchall() == [(100,), (200,)]
+
+
+def test_independent_rewatch_preserves_same_title_and_duration(database, monkeypatch, tmp_path):
+    import fetch_tautulli_data as collector
+    admin, _, _ = database
+    monkeypatch.setattr(grouped, 'ARCHIVE', tmp_path / 'archive')
+    row = event(101, reference_id=101, play_duration=1800)
+    calls = []
+
+    def fetch(command, params):
+        calls.append(params['grouping'])
+        return dict(data=[row], recordsFiltered=1)
+
+    monkeypatch.setattr(collector, 'fetch_tautulli_data', fetch)
+    with admin.cursor() as cur:
+        assert collector.sync_new_watch_history(admin, cur)
+        assert calls == [1, 1, 0]
+        cur.execute("SELECT watch_id FROM watch_history WHERE rating_key=500 ORDER BY watch_id")
+        assert cur.fetchall() == [(100,), (101,)]
+        assert not grouped.ARCHIVE.exists()
