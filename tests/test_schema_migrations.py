@@ -1,6 +1,6 @@
 """Migration runner regressions; all database calls are mocked, never production."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 import runpy
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -27,6 +27,7 @@ def migrations(tmp_path, monkeypatch):
 @pytest.fixture
 def connection(monkeypatch):
     conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (schema.SCHEMA_VERSION, True)
     monkeypatch.setattr(schema, 'connect_db', lambda: conn)
     monkeypatch.setattr(schema, 'get_database_url', lambda: 'mock-database-only')
     for name in ('ensure_settings_schema', 'sync_setting_descriptions', 'bootstrap_settings_from_env'):
@@ -98,7 +99,8 @@ def test_real_sql_errors_fail_initialization_and_close_connection(migrations, co
             raise error
     cursor.execute.side_effect = execute
     with pytest.raises(psycopg2.ProgrammingError) as raised:
-        schema.ensure_app_schema()
+        with closing(connection):
+            schema.apply_schema_updates(connection)
     assert raised.value is error
     assert call('SELECT 3;') not in cursor.execute.call_args_list
     connection.commit.assert_not_called()
@@ -109,7 +111,8 @@ def test_real_sql_errors_fail_initialization_and_close_connection(migrations, co
 def test_ensure_app_schema_skips_real_superseded_migration_and_commits(migrations, connection):
     (migrations / '003_watch_history_playback.sql').write_text(SUPERSEDED_SQL)
     (migrations / '004_valid.sql').write_text('SELECT 4;')
-    schema.ensure_app_schema()
+    with closing(connection):
+        schema.apply_schema_updates(connection)
     executed = connection.cursor.return_value.__enter__.return_value.execute.call_args_list
     assert call(SUPERSEDED_SQL) not in executed
     assert executed[-2:] == [call(LOCK_SQL), call('SELECT 4;')]
@@ -135,9 +138,11 @@ def test_fastapi_startup_runs_shared_schema_path_with_comment_only_migration(mig
          patch.object(main, 'stop_pipeline_scheduler', new_callable=AsyncMock), \
          patch.object(main, 'stop_dimension_review_worker', new_callable=AsyncMock):
         asyncio.run(startup())
-    connection.commit.assert_called_once()
+    connection.commit.assert_not_called()
     connection.close.assert_called_once()
-    assert call(SUPERSEDED_SQL) not in connection.cursor.return_value.__enter__.return_value.execute.call_args_list
+    statements = connection.cursor.return_value.__enter__.return_value.execute.call_args_list
+    assert "plexintel_schema_version" in statements[0].args[0]
+    assert all(s.args[0].strip().startswith("SELECT") for s in statements)
 
 
 def test_embedding_entrypoint_initializes_schema_without_running_embeddings(migrations, connection):
@@ -153,6 +158,8 @@ def test_embedding_entrypoint_initializes_schema_without_running_embeddings(migr
          patch('api.services.app_settings.get_setting_value', return_value=0.5):
         with pytest.raises(StopBeforeEmbeddingWork):
             runpy.run_path(str(REPO_ROOT / 'build_user_embeddings.py'), run_name='__main__')
-    connection.commit.assert_called_once()
+    connection.commit.assert_not_called()
     connection.close.assert_called_once()
-    assert call(SUPERSEDED_SQL) not in connection.cursor.return_value.__enter__.return_value.execute.call_args_list
+    statements = connection.cursor.return_value.__enter__.return_value.execute.call_args_list
+    assert "plexintel_schema_version" in statements[0].args[0]
+    assert all(s.args[0].strip().startswith("SELECT") for s in statements)

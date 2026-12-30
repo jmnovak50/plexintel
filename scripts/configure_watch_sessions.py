@@ -12,6 +12,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0,str(REPO_ROOT))
 
 import psycopg2
+from api.db.connection import destination
 from api.services.private_config import read_private_file
 from dotenv import dotenv_values
 from io import StringIO
@@ -40,6 +41,7 @@ def main(argv=None):
         if args.check:
             from api.services.watch_session_sync import require_session_writer
             values=dotenv_values(stream=StringIO(read_private_file(args.file)),interpolate=False)
+            destination(values['WATCH_SESSIONS_DATABASE_URL'], 'plexintel_session_ingest')
             connection=psycopg2.connect(values['WATCH_SESSIONS_DATABASE_URL'],connect_timeout=10,
                 options='-c default_transaction_read_only=on -c statement_timeout=10000')
             with connection.cursor() as cur:
@@ -68,7 +70,8 @@ def main(argv=None):
         parts=urlsplit(source)
         if not host or not password or not key or parts.scheme not in ('http','https') or not parts.hostname or parts.username or parts.query:
             raise ValueError('Invalid configuration')
-        dsn=psycopg2.extensions.make_dsn(host=host,port=port,dbname='plexintel',user='plexintel_session_ingest',password=password)
+        dsn=psycopg2.extensions.make_dsn(host=host,port=port,dbname='plexintel',user='plexintel_session_ingest',
+            password=password,sslmode='verify-full',sslrootcert=input('PostgreSQL CA file: ').strip())
         write_credentials(args.file,{'WATCH_SESSIONS_DATABASE_URL':dsn,'TAUTULLI_API_URL':source,
             'TAUTULLI_API_KEY':key,'WATCH_SESSIONS_RECONCILIATION_DAYS':'30','WATCH_SESSIONS_RETRIES':'1'})
         print('Created owner-only credential file. No credentials displayed; run --check before scheduling.')

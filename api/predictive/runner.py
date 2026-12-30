@@ -167,8 +167,9 @@ def run(conn,directory,*,frozen_source=None,plex=None,encoder=None,allow_stored_
                 snapshot=frozen_source
             else:
                 if collect:
+                    from api.db.connection import job_environment
                     process=subprocess.run([sys.executable,str(ROOT/'fetch_tautulli_data.py'),'--mode','incremental','--no-embeddings'],
-                        cwd=ROOT,timeout=1800)  # Retain collection diagnostics in the existing worker logs.
+                        cwd=ROOT,timeout=1800,env=job_environment())  # Retain collection diagnostics in the existing worker logs.
                     if process.returncode:raise ContractError('Source collection failed; previous predictions preserved')
                 config=policy
                 plex=plex or source.plex(config,directory/'plex-cache')

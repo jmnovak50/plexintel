@@ -45,7 +45,7 @@ def main():
         'PGPASSFILE': str(password),
         'SESSION_SECRET': 'synthetic-local-regression-session-secret',
         'SESSION_COOKIE_SECURE': 'true', 'MCP_OAUTH_REQUIRED_SCOPES': 'plexintel.read',
-        'PLEXINTEL_AGENT_SERVICE_TOKEN_FILE': '', 'OMP_NUM_THREADS': '2',
+        'PLEXINTEL_AGENT_SERVICE_TOKEN_FILE': '', 'OMP_NUM_THREADS': '2', 'OPENBLAS_NUM_THREADS': '1',
     }
     for key in ('SEERR_DISCOVERY_ENABLED', 'SEERR_DISCOVERY_WEB_PREVIEW_ENABLED',
                 'SEERR_DISCOVERY_WEB_WRITES_ENABLED', 'SEERR_DISCOVERY_SCHEDULING_ENABLED',
@@ -107,14 +107,35 @@ def main():
                     command('psql', '-h', cluster, '-p', port, '-U', user, '-d', database,
                             '-v', 'ON_ERROR_STOP=1', '-f', ROOT / 'create.sql', stdout=log)
                     setup_env = environment | {'DATABASE_URL': f'host={cluster} port={port} dbname={database} user={quoted_user}'}
-                    subprocess.run([str(python), '-c',
-                        'import sys;sys.path.insert(0,sys.argv[1]);'
-                        'from api.db.connection import connect_db;'
-                        'from api.db.schema import apply_schema_updates;'
-                        'c=connect_db();q=c.cursor();'
-                        'q.execute("CREATE UNIQUE INDEX fixture_users_id ON users(user_id)");'
-                        'c.commit();apply_schema_updates(c);c.close()', str(ROOT)],
-                        env=setup_env, check=True, stdout=log, stderr=subprocess.STDOUT)
+                    psql = ('psql', '-X', '-h', cluster, '-p', port, '-U', user, '-d', database,
+                            '-v', 'ON_ERROR_STOP=1')
+                    command(*psql, '-c', 'CREATE UNIQUE INDEX fixture_users_id ON users(user_id)', stdout=log)
+                    if database == 'plexintel_explorer_fixture':
+                        # Explorer tests reset their own fixture tables as the setup user.
+                        subprocess.run([str(python), '-c',
+                            'import os,psycopg2,sys;sys.path.insert(0,sys.argv[1]);'
+                            'from api.db.schema import apply_schema_updates;'
+                            'c=psycopg2.connect(os.environ["DATABASE_URL"]);apply_schema_updates(c);c.close()',
+                            str(ROOT)], env=setup_env, check=True, stdout=log, stderr=subprocess.STDOUT)
+                        continue
+                    command(*psql, '-c', 'CREATE ROLE plexintel_schema_owner NOLOGIN NOINHERIT; '
+                            'GRANT CREATE,USAGE ON SCHEMA public TO plexintel_schema_owner; '
+                            'CREATE ROLE plexintel_runtime LOGIN NOINHERIT; '
+                            'CREATE ROLE plexintel_jobs LOGIN NOINHERIT;', stdout=log)
+                    # The source is this launcher's fresh create.sql fixture only.
+                    plan = command(*psql, '-At', '-v', f'from_role={user}', '-v',
+                                   'to_role=plexintel_schema_owner', '-f', ROOT / 'scripts/plan_database_owners.sql',
+                                   stdout=subprocess.PIPE, text=True).stdout
+                    forward = '\n'.join(row.split('|', 1)[0] for row in plan.splitlines())
+                    command(*psql, '-1', '-f', '-', input=forward, text=True, stdout=log)
+                    operator = temporary / 'fixture-operator'
+                    operator.write_text(setup_env['DATABASE_URL'])
+                    subprocess.run([str(python), str(ROOT / 'scripts/migrate_database.py'),
+                                    '--dsn-file', str(operator), '--apply'], env=environment,
+                                   check=True, stdout=log, stderr=subprocess.STDOUT)
+                    endpoint = f'host={cluster} port={port} dbname=temporary'
+                    environment['DATABASE_URL'] = f'{endpoint} user=plexintel_runtime'
+                    environment['PLEXINTEL_JOBS_DATABASE_URL'] = f'{endpoint} user=plexintel_jobs passfile={password}'
                 command('psql', '-h', cluster, '-p', port, '-U', user, '-d', 'temporary',
                         '-v', 'ON_ERROR_STOP=1', '-f', ROOT / 'api/db/migrations/optional/simple_predictor/001_public_provenance.sql',
                         stdout=log, stderr=subprocess.STDOUT)

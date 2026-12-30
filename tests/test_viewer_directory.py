@@ -106,7 +106,7 @@ def test_missing_or_privileged_login_has_no_fallback(tmp_path):
     from types import SimpleNamespace
     settings = SimpleNamespace(key_file=tmp_path/'source.key')
     with patch.object(directory.psycopg2, 'connect') as connect, patch.object(
-            directory, 'get_database_url', return_value='sslmode=verify-full'):
+            directory, 'get_database_url', return_value='host=db.invalid dbname=fixture sslmode=verify-full'):
         with pytest.raises(FileNotFoundError):
             directory.connect(settings)
         connect.assert_not_called()

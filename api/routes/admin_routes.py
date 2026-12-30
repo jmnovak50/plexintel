@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from psycopg2.extras import RealDictCursor
 
-from api.db.connection import connect_db
+from api.db.connection import connect_db, job_environment
 from api.db.users import get_or_create_user
 from api.services.app_settings import (
     SettingsValidationError,
@@ -398,6 +398,7 @@ async def run_script(req: ScriptRequest, admin_user=Depends(require_admin)):
     try:
         result = subprocess.run(
             ["python3", req.script] if req.script.endswith(".py") else ["bash", req.script],
+            env=job_environment(),
             capture_output=True,
             text=True,
             check=False,

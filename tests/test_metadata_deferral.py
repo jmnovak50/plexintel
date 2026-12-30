@@ -12,7 +12,7 @@ from psycopg2.extras import RealDictCursor
 import pytest
 
 from api.services import metadata_ingestion as m, metadata_collection as c
-from tests.test_metadata_ingestion import db, raw, item, accepted, scalar, snap, adapter
+from tests.test_metadata_ingestion import db, metadata_worker_env, raw, item, accepted, scalar, snap, adapter
 
 
 def source_adapter(db, sources):
@@ -260,7 +260,7 @@ raise SystemExit(f.cli(['--mode','full']))
     value=raw();value['guid']='local://1'
     def run(source):
         return subprocess.run([sys.executable,'-c',script,json.dumps(source)],cwd=Path(__file__).resolve().parents[1],
-            env={**os.environ,'DATABASE_URL':db.dsn},capture_output=True,text=True)
+            env=metadata_worker_env(db),capture_output=True,text=True)
     deferred=run(value)
     assert deferred.returncode==0,deferred.stdout+deferred.stderr
     assert 'completed_with_deferrals' in deferred.stdout and 'new title(s) deferred' in deferred.stdout

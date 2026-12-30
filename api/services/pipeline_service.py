@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from psycopg2.extras import RealDictCursor
 
-from api.db.connection import connect_db
+from api.db.connection import background_job, connect_db, job_environment
 from api.services.app_settings import get_setting_value
 from api.predictive.progress import EVENT, STAGES, STAGE_NAMES, EventReader, clean_metrics, event_details
 from api.predictive.failures import VERIFICATION_ONLY_EXIT,classify_failure,failure_message
@@ -97,7 +97,7 @@ def _python_executable() -> str:
 
 
 def build_pipeline_environment() -> dict[str, str]:
-    env = dict(os.environ)
+    env = job_environment()
     try:
         user_entry = pwd.getpwuid(os.geteuid())
         env.setdefault("USER", user_entry.pw_name)
@@ -119,8 +119,6 @@ def build_pipeline_environment() -> dict[str, str]:
         env["PYTHONPATH"] = os.pathsep.join(
             part for part in (str(REPO_ROOT), python_path) if part
         )
-    env.setdefault("PGHOST", "localhost")
-    env.setdefault("PGPORT", "5432")
     return env
 
 
@@ -1027,6 +1025,7 @@ def _scheduled_retry_state(conn, schedule_key: str, *, now_utc: datetime | None 
     return None
 
 
+@background_job
 def run_scheduled_pipeline(*, triggered_by: str | None = None) -> dict[str, Any]:
     enabled = get_setting_value("pipeline.enabled", default=False)
     if not enabled:
@@ -1398,6 +1397,7 @@ def get_pipeline_runs(*, limit: int = 50) -> dict[str, Any]:
         conn.close()
 
 
+@background_job
 def purge_pipeline_runs(*, keep: int) -> dict[str, int]:
     """Delete older terminal run history while preserving scheduler safety markers."""
     current_schedule_key = get_pipeline_schedule_slot()["schedule_key"]

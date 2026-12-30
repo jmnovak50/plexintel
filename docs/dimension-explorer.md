@@ -9,14 +9,14 @@ Production serves the explorer from `/opt/plexintel` on Acorn and uses the activ
 For an isolated legacy installation with a compatible `xgb_model.pkl`, run the following from the local checkout root using that installation's database and Python environment:
 
 ```bash
-./plexenv/bin/python scripts/migrate_dimension_explorer.py
+./plexenv/bin/python scripts/migrate_dimension_explorer.py --dsn-file "$MAINTENANCE_DSN_FILE"
 ./plexenv/bin/python scripts/register_dimension_config.py --model xgb_model.pkl
 cd frontend
 npm run build
 cd ..
 ```
 
-The first command applies only the additive SQL in `api/db/migrations/`. Normal API/CLI startup also applies those migrations via `api/db/schema.py`. The second reads the trusted local model artifact and the database vector-column widths, verifies contiguous `emb_*` feature names, and records observed configuration metadata. It does **not** train, score, relabel, import CSV history, or associate old SHAP rows with a model. Use `--inspect-only` to inspect metadata without registering it. Registration refuses to reassign an incompatible active configuration; changing embedding models/layouts requires an explicit data migration outside this feature.
+The first command applies only the additive SQL in `api/db/migrations/`. API startup checks the installed revision. Provision roles and run the [full operator upgrade](database-cutover.md) before starting or upgrading the application. Use a separate jobs environment for registration. The second reads the trusted local model artifact and the database vector-column widths, verifies contiguous `emb_*` feature names, and records observed configuration metadata. It does **not** train, score, relabel, import CSV history, or associate old SHAP rows with a model. Use `--inspect-only` to inspect metadata without registering it. Registration refuses to reassign an incompatible active configuration; changing embedding models/layouts requires an explicit data migration outside this feature.
 
 For a separate Docker installation, run from that same project root:
 

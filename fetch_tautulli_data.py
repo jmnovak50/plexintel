@@ -13,7 +13,7 @@ from pgvector.psycopg2 import register_vector
 from pgvector import Vector
 # Ollama embedding client (NAS-hosted EmbeddingGemma)
 from ollama_embeddings import embed_texts
-from api.db.connection import connect_db
+from api.db.connection import connect_db, restricted_connection, select_jobs
 from api.services.app_settings import get_setting_value, resolve_settings
 from api.services.tautulli_api import (
     TautulliApiError,
@@ -685,7 +685,7 @@ def run_watch_sessions(*, dry_run=False, since=None, until=None, page_size=1000,
     conn = None
     try:
         load_session_credentials()
-        conn = psycopg2.connect(os.environ["WATCH_SESSIONS_DATABASE_URL"], connect_timeout=10)
+        conn = restricted_connection(os.environ["WATCH_SESSIONS_DATABASE_URL"], "plexintel_session_ingest", connect_timeout=10)
         return ingest_sessions(conn, dry_run=dry_run, since=since, until=until,
                                page_size=page_size, incremental=incremental)
     except PrivateConfigError:
@@ -966,7 +966,7 @@ def main(*, dry_run=False):
     from api.services.metadata_collection import run
     return run(sys.modules[__name__], mode="full", dry_run=dry_run)
 
-def cli(argv=None):
+def cli(argv=None, *, worker=False):
     parser = argparse.ArgumentParser(description="Plex/Tautulli importer: explicit acceptance, never implicit reimport")
     parser.add_argument("--mode", required=True, choices=["full", "incremental", "recover", "embeddings", "watch_embeddings", "backfill_cast_order", "watch-history-backfill", "watch-sessions-backfill", "watch-sessions-sync"])
     parser.add_argument("--dry-run", action="store_true")
@@ -983,6 +983,10 @@ def cli(argv=None):
             stats = run_watch_sessions(dry_run=args.dry_run, since=args.since, until=args.until,
                                       page_size=args.page_size, incremental=args.mode == "watch-sessions-sync")
             return 75 if stats.get("busy") else (1 if stats["failed"] or stats["errors"] else 0)
+        if worker:
+            select_jobs()
+            from api.db.schema import ensure_app_schema
+            ensure_app_schema()
         if args.mode == "full": main(dry_run=args.dry_run)
         elif args.mode == "incremental": run_incremental_load(embed=not args.no_embeddings, dry_run=args.dry_run)
         elif args.mode == "recover": recover_missing_media(dry_run=args.dry_run)
@@ -1011,4 +1015,4 @@ def cli(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(cli())
+    raise SystemExit(cli(worker=True))

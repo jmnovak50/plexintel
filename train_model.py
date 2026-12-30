@@ -5,11 +5,12 @@ load_dotenv()
 import pandas as pd
 import numpy as np
 import psycopg2
+from sqlalchemy.pool import NullPool
 from sqlalchemy import create_engine
 import os
 from urllib.parse import urlsplit, urlunsplit
 
-from api.db.connection import get_database_url
+from api.db.connection import connect_db, get_database_url
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
@@ -40,8 +41,8 @@ def load_training_data():
             "No database connection configured. Set DATABASE_URL or DB_NAME/DB_USER/DB_HOST/DB_PORT."
         )
 
-    print(f"🔌 Loading training_data from {_redact_db_url(DB_URL)}")
-    engine = create_engine(DB_URL)
+    print("Loading training_data")
+    engine = create_engine('postgresql+psycopg2://', creator=connect_db, poolclass=NullPool)
     query = "SELECT * FROM training_data WHERE embedding IS NOT NULL"
     df = pd.read_sql(query, engine)
     print(f"📦 Loaded {len(df)} training rows with non-null embeddings.")
@@ -74,7 +75,7 @@ def load_actor_distinct_title_stats():
     Episodes use show_rating_key when available so a long TV series counts as one
     title. Movies use their own rating_key.
     """
-    engine = create_engine(DB_URL)
+    engine = create_engine('postgresql+psycopg2://', creator=connect_db, poolclass=NullPool)
     query = """
         WITH actor_media AS (
             SELECT

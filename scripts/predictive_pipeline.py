@@ -70,4 +70,10 @@ def main(argv=None):
         if conn is not None:conn.close()
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    from api.db.connection import select_jobs
+    from api.db.schema import ensure_app_schema
+    load_dotenv(ROOT/'.env', override=False)
+    select_jobs()
+    ensure_app_schema()
+    raise SystemExit(main())

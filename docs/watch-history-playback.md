@@ -128,11 +128,10 @@ there is no saved value. Application setup imports configured environment
 defaults into the settings table.
 
 To apply just the recommendation listing migration to an initialized
-deployment, run from the Acorn checkout:
+deployment, run from the approved maintenance checkout using an operator-only DSN file:
 
 ```bash
-cd /opt/plexintel
-plexenv/bin/python scripts/migrate_dimension_explorer.py --only 007_recommendation_playhead_eligibility.sql
+plexenv/bin/python scripts/migrate_dimension_explorer.py --dsn-file "$MAINTENANCE_DSN_FILE" --only 007_recommendation_playhead_eligibility.sql
 ```
 
 To roll back the view, first revert the deploying source revision so application

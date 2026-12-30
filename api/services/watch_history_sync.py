@@ -386,7 +386,11 @@ def apply_current_groups(conn, cursor, rows, fetch):
     if conn.autocommit:
         raise UnresolvedGroup('transaction_required')
     # Serialize with raw ingestion and other grouped writers. Never wait behind publication.
-    cursor.execute('''LOCK TABLE public.watch_history, public.watch_sessions,
+    from api.db.connection import is_jobs
+    if is_jobs(conn):
+        cursor.execute('SELECT public.lock_grouped_history()')
+    else:
+        cursor.execute('''LOCK TABLE public.watch_history, public.watch_sessions,
                       public.watch_session_memberships, public.watch_embeddings
                       IN SHARE ROW EXCLUSIVE MODE NOWAIT''')
     cursor.execute('''SELECT watch_id,rating_key,username FROM public.watch_history

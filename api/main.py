@@ -54,6 +54,8 @@ from api.services.recommendation_query_service import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if os.getenv("PLEXINTEL_DB_WORKLOAD"):
+        raise RuntimeError("Web workers must use the general runtime identity")
     ensure_app_schema()
     print("🚀 Backend started with session middleware active.")
     async with mcp_runtime.lifespan():

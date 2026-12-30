@@ -3,7 +3,7 @@ import asyncio
 import contextlib
 import subprocess
 from psycopg2.extras import RealDictCursor
-from api.db.connection import connect_db
+from api.db.connection import background_job, connect_db
 from api.services.pipeline_service import (
     REPO_ROOT, _python_executable, build_pipeline_environment, try_acquire_pipeline_lock, _append_pipeline_log,
 )
@@ -13,6 +13,7 @@ from api.services.dimension_config import get_active_config, semantic_media_rang
 _task = None
 
 
+@background_job
 def dispatch_review():
     # Do not contend for (or log acquisition of) the pipeline lock when there is no work.
     with contextlib.closing(connect_db()) as conn, conn:

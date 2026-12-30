@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 from psycopg2.extras import RealDictCursor
 
-from api.db.connection import connect_db
+from api.db.connection import connect_db, restricted_connection
 from api.services.recommendation_query_service import (
     _build_recommendations_query,
     is_media_type_view_alias,
@@ -652,7 +652,7 @@ def get_agent_watch_history(
     connection = None
     try:
         dsn = os.getenv("WATCH_HISTORY_DATABASE_URL")
-        connection = psycopg2.connect(dsn, cursor_factory=RealDictCursor) if dsn else _get_conn()
+        connection = restricted_connection(dsn, "plexintel_history_login", cursor_factory=RealDictCursor) if dsn else _get_conn()
         if dsn:
             connection.set_session(readonly=True)
         with connection as conn:

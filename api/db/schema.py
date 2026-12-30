@@ -14,7 +14,7 @@ CANONICAL_FEEDBACK_VALUES = (
 )
 
 
-def apply_schema_updates(conn) -> None:
+def apply_schema_updates(conn, *, commit=True) -> None:
     with conn.cursor() as cur:
         ensure_settings_schema(conn)
         sync_setting_descriptions(conn)
@@ -598,18 +598,40 @@ def apply_schema_updates(conn) -> None:
             """
         )
     apply_dimension_schema(conn)
-    conn.commit()
-    bootstrap_settings_from_env(conn)
+    if commit:
+        conn.commit()
+        bootstrap_settings_from_env(conn)
+    else:
+        bootstrap_settings_from_env(conn, commit=False)
 
 
-def ensure_app_schema(db_url: str | None = None) -> None:
-    resolved_db_url = db_url or get_database_url()
-    if not resolved_db_url:
-        return
+SCHEMA_VERSION = 1
 
-    conn = psycopg2.connect(resolved_db_url) if db_url else connect_db()
+
+def ensure_app_schema() -> None:
+    """Check compatibility before workers start. Only the operator runs migrations."""
+    conn = connect_db()
+    message = (f"PlexIntel requires schema revision {SCHEMA_VERSION}. Check database grants "
+               "and run scripts/migrate_database.py --apply as the maintenance operator.")
     try:
-        apply_schema_updates(conn)
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT revision,
+                       to_regprocedure('public.lock_grouped_history()') IS NOT NULL
+                   AND to_regprocedure('public.lock_feedback_for_publication()') IS NOT NULL
+                   AND to_regprocedure('public.lock_scoring_settings()') IS NOT NULL
+                FROM public.plexintel_schema_version WHERE singleton
+            """)
+            if cur.fetchone() != (SCHEMA_VERSION, True):
+                raise RuntimeError(message)
+            cur.execute("""
+                SELECT u.user_id, u.display_timezone, s.raw_value, p.current_stage_key,
+                       l.rating_key, w.watch_id
+                FROM public.users u, public.app_settings s, public.pipeline_runs p,
+                     public.library_catalog_v l, public.watch_history_playback_v w LIMIT 0
+            """)
+    except psycopg2.Error:
+        raise RuntimeError(message) from None
     finally:
         conn.close()
 

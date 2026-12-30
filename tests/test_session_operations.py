@@ -90,7 +90,7 @@ def test_credential_check_is_read_only_and_checks_ip_trigger(tmp_path,capsys):
     from scripts import configure_watch_sessions as setup
     from unittest.mock import MagicMock
     path=tmp_path/'check.env'
-    write_credentials(path,{'WATCH_SESSIONS_DATABASE_URL':'fixture-only-dsn'})
+    write_credentials(path,{'WATCH_SESSIONS_DATABASE_URL':'host=/tmp/fixture-only-dsn dbname=fixture user=plexintel_session_ingest'})
     connection=MagicMock()
     cursor=connection.cursor.return_value.__enter__.return_value
     cursor.fetchone.side_effect=[(False,),('plexintel_session_ingest','plexintel',0),(0,),(True,)]

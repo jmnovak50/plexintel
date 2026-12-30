@@ -49,6 +49,24 @@ def db():
         admin.close()
 
 
+def metadata_worker_env(db):
+    # The subprocess runs as the real non-owner jobs identity in this partial schema.
+    params = db.get_dsn_parameters()
+    assert params['host'].startswith('/tmp/plexintel-metadata-pg-')
+    with db.cursor() as q:
+        q.execute("""DO $$ BEGIN
+            IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname='plexintel_jobs') THEN
+              CREATE ROLE plexintel_jobs LOGIN NOINHERIT;
+            END IF;
+            END $$;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO plexintel_jobs;
+            GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO plexintel_jobs""")
+    db.commit()
+    return {**os.environ, 'PLEXINTEL_DB_WORKLOAD':'jobs',
+            'DATABASE_URL':psycopg2.extensions.make_dsn(host=params['host'], port=params['port'],
+                                                        dbname=params['dbname'], user='plexintel_jobs')}
+
+
 def raw(key=1,kind='movie',**extra):
     return dict(rating_key=str(key),title='Fixture '+str(key),media_type=kind,
                 guid=f'plex://{kind}/fixture-{key}',duration='5400000' if kind in ('movie','episode') else None,
@@ -583,7 +601,7 @@ def test_full_and_incremental_history_modes_keep_their_original_scope(db):
 
 
 def test_importer_cli_no_args_is_readonly_and_failed_collection_exits_nonzero(db):
-    env={**os.environ,'DATABASE_URL':db.dsn}
+    env=metadata_worker_env(db)
     noargs=subprocess.run([sys.executable,'fetch_tautulli_data.py'],cwd=ROOT,env=env,capture_output=True,text=True)
     assert noargs.returncode==2
     script='''import fetch_tautulli_data as f
@@ -689,7 +707,7 @@ def test_correction_operator_defers_during_predictive_writer(db):
 def test_correction_cli_preview_apply_dry_run_and_replay(db,tmp_path):
     accepted(db)
     changes=tmp_path/'changes.json';changes.write_text(json.dumps({'fields':{'summary':'Reviewed via CLI'}}))
-    preview=tmp_path/'preview.json';env={**os.environ,'DATABASE_URL':db.dsn}
+    preview=tmp_path/'preview.json';env=metadata_worker_env(db)
     def command(*args):return subprocess.run([sys.executable,'scripts/correct_metadata.py',*args],cwd=ROOT,env=env,capture_output=True,text=True)
     prepared=command('preview','--rating-key','1','--changes',str(changes),'--operator','fixture','--reason','Approved fixture','--output',str(preview))
     assert prepared.returncode==0,prepared.stderr
@@ -768,10 +786,16 @@ def test_actual_importer_subprocess_history_and_dry_run(db,tmp_path):
              percent_complete double precision,watch_id integer PRIMARY KEY,media_type text,username text,title text,
              episode_title text,season_number integer,episode_number integer,friendly_name text,show_rating_key integer);''')
     db.commit()
-    # Current grouped writer also validates durable raw-session membership.
+    # Same linkage fixture required by the current grouped writer, plus its real jobs lock.
     with db.cursor() as q:
         q.execute('CREATE TABLE watch_embeddings(watch_id integer PRIMARY KEY, embedding vector(768))')
         q.execute((ROOT/'api/db/migrations/004_watch_sessions.sql').read_text())
+        q.execute("CREATE TABLE public.app_settings(key text); CREATE TABLE public.user_feedback(id int)")
+    db.commit()
+    env = metadata_worker_env(db)
+    with db.cursor() as q:
+        q.execute((ROOT/'api/db/migrations/optional/security/locks.sql').read_text())
+        q.execute("REVOKE INSERT, UPDATE, DELETE ON watch_sessions FROM plexintel_jobs")
     db.commit()
     # Real CLI/controller/history writer, only the remote source is synthetic.
     script='''import sys,json
@@ -785,7 +809,6 @@ f.sync_users_from_tautulli=users
 f.fetch_watch_history_pages=lambda **kwargs: {'ok':True,'rows':[{'id':900,'reference_id':900,'rating_key':1,'user':'FixtureViewer','title':'Fixture 1','media_type':'movie','date':1700000010,'play_duration':3000,'percent_complete':80,'group_ids':'900','group_count':1}]}
 raise SystemExit(f.cli(['--mode','full']+(['--dry-run'] if sys.argv[2]=='preview' else [])))
 '''
-    env={**os.environ,'DATABASE_URL':db.dsn}
     def run(value,mode):
         return subprocess.run([sys.executable,'-c',script,json.dumps(value),mode],cwd=ROOT,env=env,text=True,capture_output=True)
     preview=run(raw(),'preview');assert preview.returncode==0,preview.stderr+preview.stdout

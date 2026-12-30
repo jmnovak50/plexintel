@@ -22,7 +22,6 @@ def test_unmocked_discovery_cannot_persist_fixture_into_operator_settings(monkey
 def test_explicit_persistence_test_uses_only_a_fake_connection(monkeypatch):
     conn=MagicMock();connect=Mock(return_value=conn)
     monkeypatch.setattr(poster_service,'connect_db',connect)
-    monkeypatch.setattr(poster_service,'ensure_settings_schema',Mock())
     actual_persist('isolated-test-machine')
     connect.assert_called_once_with();conn.commit.assert_called_once_with()
     values=conn.cursor.return_value.__enter__.return_value.execute.call_args.args[1]

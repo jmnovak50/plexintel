@@ -17,7 +17,7 @@ from psycopg2 import IntegrityError
 from psycopg2.extras import RealDictCursor
 from PIL import Image
 
-from api.db.connection import connect_db
+from api.db.connection import background_job, connect_db
 from api.services.app_settings import get_setting_value
 from api.services.poster_service import (
     build_plex_item_url_from_context,
@@ -1372,6 +1372,7 @@ def _get_schedule_slot(now_utc: datetime | None = None) -> dict[str, Any]:
     return {"slot_dt": slot_dt, "schedule_key": schedule_key, "due": True}
 
 
+@background_job
 def run_scheduled_digest(*, force: bool = False, triggered_by: str | None = None) -> dict[str, Any]:
     digest_settings = _get_digest_settings()
     if not digest_settings["enabled"] and not force:

@@ -8,7 +8,7 @@ from xml.etree import ElementTree
 import httpx
 import psycopg2
 
-from api.db.connection import get_database_url
+from api.db.connection import get_database_url, check_login, destination
 from api.services.plex_service import _build_plex_headers
 from api.services.tracearr_client import private_text
 
@@ -20,7 +20,12 @@ def connect(settings, *, writer=False):
     if not password:
         raise ValueError('Missing viewer credentials')
     dsn = get_database_url() or ''
-    tls = psycopg2.extensions.parse_dsn(dsn).get('sslmode')
+    params = psycopg2.extensions.parse_dsn(dsn)
+    for name in ('password', 'passfile'):
+        params.pop(name, None)
+    params['user'] = role
+    dsn = psycopg2.extensions.make_dsn(**params)
+    tls = destination(dsn, role).get('sslmode')
     conn = psycopg2.connect(
         dsn, user=role, password=password, connect_timeout=3,
         sslmode=tls if tls in ('verify-ca', 'verify-full') else 'require',
@@ -30,7 +35,7 @@ def connect(settings, *, writer=False):
     if conn.info.user != role or conn.info.parameter_status('is_superuser') != 'off':
         conn.close()
         raise ValueError('Unexpected viewer login')
-    return conn
+    return check_login(conn, role)
 
 
 def read(settings, query, args=()):

@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 import joblib
 import psycopg2
+from sqlalchemy.pool import NullPool
 from sqlalchemy import create_engine, text
 import ast
 from datetime import datetime
@@ -50,7 +51,7 @@ RECOMMENDATION_SWAP_COLUMNS = [
 ]
 
 def get_engine():
-    return create_engine(DB_URL)
+    return create_engine('postgresql+psycopg2://', creator=connect_db, poolclass=NullPool)
 
 def prepare_recommendations_staging_table(engine):
     with engine.begin() as conn:

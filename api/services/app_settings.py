@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from psycopg2.extras import RealDictCursor
 from psycopg2 import sql
 
-from api.db.connection import connect_db
+from api.db.connection import connect_db, is_jobs
 from api.predictive.contracts import (ContractError,ENGAGEMENT_SETTING_KEYS,
     configured_engagement_thresholds)
 
@@ -1554,7 +1554,7 @@ def sync_setting_descriptions(conn) -> None:
             )
 
 
-def bootstrap_settings_from_env(conn) -> None:
+def bootstrap_settings_from_env(conn, *, commit=True) -> None:
     ensure_settings_schema(conn)
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(f"SELECT key, raw_value, source FROM {SETTINGS_TABLE}")
@@ -1584,19 +1584,8 @@ def bootstrap_settings_from_env(conn) -> None:
                 """,
                 (definition.key, format_raw_value(definition, env_value), ENV_SOURCE, DEFAULT_SOURCE),
             )
-    conn.commit()
-
-
-def ensure_settings_bootstrap() -> None:
-    try:
-        conn = connect_db()
-    except Exception:
-        return
-
-    try:
-        bootstrap_settings_from_env(conn)
-    finally:
-        conn.close()
+    if commit:
+        conn.commit()
 
 
 def _fetch_setting_rows_strict(keys, *, conn=None, lock=False):
@@ -1626,7 +1615,10 @@ def _fetch_setting_rows_strict(keys, *, conn=None, lock=False):
                 cur.execute("SELECT current_setting('transaction_isolation') AS isolation")
                 if cur.fetchone()['isolation'] != 'read committed':
                     raise SettingsUnavailableError('Settings reservation requires READ COMMITTED')
-                cur.execute(sql.SQL('LOCK TABLE {} IN SHARE MODE NOWAIT').format(sql.Identifier(*SETTINGS_TABLE.split('.'))))
+                if is_jobs(conn):
+                    cur.execute("SELECT public.lock_scoring_settings()")
+                else:
+                    cur.execute(sql.SQL('LOCK TABLE {} IN SHARE MODE NOWAIT').format(sql.Identifier(*SETTINGS_TABLE.split('.'))))
             cur.execute(sql.SQL('''SELECT key, raw_value, source, updated_at, updated_by, description
                 FROM {} WHERE key = ANY(%s)''').format(sql.Identifier(*SETTINGS_TABLE.split('.'))), (list(keys),))
             return {row['key']: row for row in cur.fetchall()}
@@ -1772,7 +1764,6 @@ def save_settings(*, updates: dict[str, Any], clear_keys: Iterable[str], updated
 
     conn = connect_db()
     try:
-        ensure_settings_schema(conn)
         if set(ENGAGEMENT_SETTING_KEYS).intersection(set(normalized_updates) | set(normalized_clears)):
             # Serialize pair validation and writes, including an absent new setting.
             # This uses the existing settings table and short transaction only.

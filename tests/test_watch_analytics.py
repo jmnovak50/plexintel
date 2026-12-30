@@ -160,8 +160,8 @@ def test_missing_link_or_ambiguous_actor(tmp_path):
         patch.object(wa, "Tracearr") as client,
         patch.object(wa, "read_local", return_value=[(1, "test", True)] * 2),
     ):
-        for scope in ("self", "server"):
-            with pytest.raises(wa.AnalyticsError, match="identity_unresolved"):
+        for scope, code in (("self", "personal_disabled"), ("server", "identity_unresolved")):
+            with pytest.raises(wa.AnalyticsError, match=code):
                 anyio.run(wa.statistics, MCPAuthContext(**ADMIN), query(scope=scope))
         client.assert_not_called()
 
@@ -201,16 +201,21 @@ def test_reviewed_only_and_no_sensitive_fields(tmp_path, scope):
             {"id": "users", "dimensions": ["user"]},
         ],
     )
+    if scope == "self":
+        # Even an explicitly reviewed local account is not a personal grant.
+        with pytest.raises(wa.AnalyticsError, match="personal_disabled"):
+            execute(config(tmp_path, reviewed=[LINK], personal_enabled=True), q, handler)
+        return
     result = execute(
         config(tmp_path, reviewed=[LINK], personal_enabled=True),
         q,
         handler,
-        dict(ADMIN, is_admin=scope != "self"),
+        ADMIN,
     )
     data = result.model_dump_json()
     assert "private" not in data.lower() and "trr_pub_" not in data
     assert not any(uid(i) in data for i in range(1, 5))
-    assert ("Self" if scope == "self" else LINK["label"]) in data
+    assert LINK["label"] in data
     assert "Phone" in data and "Other" in data
 
 

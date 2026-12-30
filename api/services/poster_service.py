@@ -10,7 +10,6 @@ from psycopg2.extras import RealDictCursor
 from api.db.connection import connect_db
 from api.services.app_settings import (
     SETTINGS_TABLE,
-    ensure_settings_schema,
     format_raw_value,
     get_setting_definition,
     get_setting_value,
@@ -131,7 +130,6 @@ def persist_plex_server_identifier(server_identifier: str) -> None:
         definition = get_setting_definition("plex.server_identifier")
         conn = connect_db()
         try:
-            ensure_settings_schema(conn)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""

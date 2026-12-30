@@ -19,7 +19,7 @@ from api.services.discovery_workspace import reader,effective_config
 from api.services.seerr_client import SeerrClient,SeerrError
 from api.services.seerr_discovery import build_scopes,sync_discovery
 from api.db.seerr_discovery import DiscoveryRepository
-from api.db.connection import connect_db
+from api.db.connection import background_job, connect_db
 
 PREFIX='content_discovery_'
 SCHEDULE_KEYS=tuple(k for k in SETTINGS_BY_KEY if k.startswith('discovery.'))
@@ -186,7 +186,7 @@ def submit(request,user,*,operation='manual',schedule_key=None):
             note=dict(request=request.model_dump(mode='json'),operation=operation)
             def progress(event):
                 note.update(progress=event);_update_job(job_id,note=note)
-            if request.persist:conn=connect_db()
+            if request.persist:conn=background_job(connect_db)()
             result=sync_discovery(SeerrClient(current),current,scopes,repository=DiscoveryRepository(conn) if conn else None,
                                  dry_run=not request.persist,enrich_due=operation=='refresh',log=progress)
             # Keep bounded accounting, not potentially huge title/pagination JSON,
@@ -229,6 +229,7 @@ def jobs(job_id=None,page=1,limit=25):
             items.append(item)
         return dict(items=items,total=total,page=page,limit=limit)
 
+@background_job
 def run_scheduled_discovery(now=None):
     # Called by the EXISTING scheduler loop; no DB/config access while disabled.
     if not flag('SCHEDULING_ENABLED') or not flag('WEB_WRITES_ENABLED'):return dict(status='disabled')

@@ -5,6 +5,7 @@ last committed recommendations throughout fitting and staging.
 """
 from contextlib import contextmanager
 from datetime import datetime,timezone
+from api.db.connection import is_jobs
 import hashlib,json,os,subprocess,tempfile,tarfile,shutil
 from psycopg2.extensions import parse_dsn,make_dsn
 from pathlib import Path
@@ -187,9 +188,9 @@ def file_sha256(path):
 
 def pg_connection(conn):
     # Never put a database password in a subprocess argument or command log.
-    values=parse_dsn(conn.dsn);environment=dict(os.environ)
+    values=parse_dsn(conn.dsn);environment={k:os.environ[k] for k in ('PATH','HOME','LANG','LC_ALL','TZ') if k in os.environ}
     secret=values.pop('password',None)
-    if secret is not None:environment['PGPASSWORD']=secret
+    if secret is not None and not values.get('passfile'):environment['PGPASSWORD']=secret
     return make_dsn(**values),environment
 
 
@@ -248,8 +249,23 @@ def restore_last_good(conn,directory):
         os.replace(temp,config['model_path']);load_model(config)
         dsn,environment=pg_connection(conn)
         restored=work/'restored.sql'
+        # Rows carry explicit IDs. Never rewind nontransactional sequences on
+        # recovery or grant jobs UPDATE on sequences just to replay setval.
+        toc = subprocess.run(['pg_restore','--list',str(work/'published.dump')],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, env=environment)
+        if toc.returncode:
+            raise ContractError('Recovery dump inventory unavailable')
+        selection = work/'restore.list'
+        with selection.open('wb') as entries:
+            for line in toc.stdout.splitlines(keepends=True):
+                fields = line.split()
+                if fields[3:6] == [b'SEQUENCE', b'SET', b'public'] and fields[6:7] in (
+                    [b'recommendations_id_seq'], [b'training_data_id_seq']
+                ):
+                    continue
+                entries.write(line)
         with restored.open('wb') as output:
-            process=subprocess.run(['pg_restore','--data-only','--file=-',str(work/'published.dump')],stdout=output,stderr=subprocess.PIPE,timeout=300,env=environment)
+            process=subprocess.run(['pg_restore','--data-only','--use-list',str(selection),'--file=-',str(work/'published.dump')],stdout=output,stderr=subprocess.PIPE,timeout=300,env=environment)
         if process.returncode:raise ContractError('Recovery dump cannot be decoded')
         before=work/'before.sql';after=work/'after.sql'
         with conn.cursor() as cur:
@@ -283,6 +299,9 @@ def publish(conn,config,expected_config,expected_source,*,backup_directory,failp
         with conn.cursor() as cur:
             cur.execute("SET LOCAL lock_timeout='8s'")
             for table in SOURCE:
+                if table == 'user_feedback' and is_jobs(conn):
+                    cur.execute('SELECT public.lock_feedback_for_publication()')
+                    continue
                 cur.execute(sql.SQL('LOCK TABLE public.{} IN SHARE MODE').format(sql.Identifier(table)))
             for table in PUBLISHED:
                 cur.execute(sql.SQL('LOCK TABLE public.{} IN SHARE ROW EXCLUSIVE MODE').format(sql.Identifier(table)))

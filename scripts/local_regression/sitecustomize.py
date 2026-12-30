@@ -71,12 +71,20 @@ def install():
         def guarded(dsn=None, **kwargs):
             parameters = parse_dsn(dsn or '') | {
                 k: str(v) for k, v in kwargs.items()
-                if k in ('host', 'hostaddr', 'port', 'service', 'user')
+                if k in ('host', 'hostaddr', 'port', 'service', 'user', 'dbname')
             }
+            host, db = parameters.get('host'), parameters.get('dbname', '')
+            allowed = {os.environ['LOCAL_REGRESSION_USER']}
+            if host == hosts[0] and db == 'temporary':
+                allowed.update(('plexintel_runtime', 'plexintel_jobs'))
+            elif host == hosts[0] and db == 'plexintel_watch_fixture':
+                allowed.update(('watch_fixture_ingest', 'plexintel_history_login'))
+            elif host == hosts[2] and db.startswith('metadata_'):
+                allowed.add('plexintel_jobs')
             if (parameters.get('host') not in hosts or parameters.get('hostaddr')
                     or parameters.get('service')
                     or parameters.get('port') != os.environ['LOCAL_REGRESSION_PORT']
-                    or parameters.get('user') != os.environ['LOCAL_REGRESSION_USER']):
+                    or parameters.get('user') not in allowed):
                 raise AssertionError('Non-fixture database connection forbidden')
             return original(dsn, **kwargs)
 

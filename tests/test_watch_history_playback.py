@@ -152,12 +152,12 @@ def database():
           IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname='watch_fixture_ingest') THEN
             CREATE ROLE watch_fixture_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
           END IF;
-          IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname='watch_fixture_reader') THEN
-            CREATE ROLE watch_fixture_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+          IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname='plexintel_history_login') THEN
+            CREATE ROLE plexintel_history_login LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
           END IF;
         END $$;
         GRANT plexintel_session_writer TO watch_fixture_ingest;
-        GRANT plexintel_history_reader TO watch_fixture_reader;
+        GRANT plexintel_history_reader TO plexintel_history_login;
         ''')
     conn.commit()
     assert model_snapshot(conn) == before_migration
@@ -319,13 +319,13 @@ def test_view_representation_filters_and_reader_privileges(database,monkeypatch)
     rows=[event(player='A'),event(101,player='B')]
     assert sessions.ingest_sessions(worker,fetch=mock_source(rows))['errors']==0
     # Same timestamp tie resolves to highest source ID, never row duplication.
-    monkeypatch.setenv('WATCH_HISTORY_DATABASE_URL', psycopg2.extensions.make_dsn(dsn,user='watch_fixture_reader'))
+    monkeypatch.setenv('WATCH_HISTORY_DATABASE_URL', psycopg2.extensions.make_dsn(dsn,user='plexintel_history_login'))
     result=service.get_agent_watch_history(user='fixture',player='B')
     assert result.count==1 and result.results[0].watch_id==100
     assert result.results[0].played_duration==1800
     assert service.get_agent_watch_history(player='A').count==0
     assert service.get_agent_watch_history().count==2
-    reader=psycopg2.connect(dsn,user='watch_fixture_reader')
+    reader=psycopg2.connect(dsn,user='plexintel_history_login')
     try:
         with reader.cursor() as cur,pytest.raises(psycopg2.errors.InsufficientPrivilege):
             cur.execute('SELECT ip_address FROM watch_sessions')

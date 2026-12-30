@@ -4,11 +4,14 @@ from contextlib import ExitStack
 from fastapi.testclient import TestClient
 
 def test_real_startup_and_catalog():
-    from api.db.connection import connect_db
+    from api.db.connection import background_job, connect_db
     from api import main
-    with connect_db() as conn, conn.cursor() as cursor:
+    with background_job(connect_db)() as conn, conn.cursor() as cursor:
+        assert conn.info.user == 'plexintel_jobs'
         cursor.execute("INSERT INTO library(rating_key,title,media_type,duration) "
                        "VALUES(900001,'Aster Synthetic Movie','movie',6000000)")
+    with connect_db() as web:
+        assert web.info.user == 'plexintel_runtime'
     # Only scheduler activation is substituted; application schema startup is real.
     with ExitStack() as stack:
         for name in ('digest_scheduler','pipeline_scheduler','dimension_review_worker'):

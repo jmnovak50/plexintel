@@ -30,7 +30,7 @@ from pydantic import (
     model_validator,
 )
 
-from api.db.connection import get_database_url
+from api.db.connection import connect_db
 from api.services import historical_windows as history
 from api.services import viewer_directory
 from api.services.viewer_identity import load_labels
@@ -298,12 +298,9 @@ def windows(query: Query, now: datetime, max_days=None):
 
 
 def read_local(sql, args=()):
-    import psycopg2
-
     with (
         closing(
-            psycopg2.connect(
-                get_database_url() or "",
+            connect_db(
                 connect_timeout=2,
                 options="-c default_transaction_read_only=on -c statement_timeout=2000",
             )
@@ -331,12 +328,10 @@ def authorize(actor, q, settings):
         raise AnalyticsError("forbidden")
     if q.scope == "server":
         return None
-    if not settings.personal_enabled:
+    if q.scope == "self" or not settings.personal_enabled:
         raise AnalyticsError("personal_disabled")
     for link in settings.reviewed:
-        if (q.scope == "self" and link.local_id == actor.user_id) or (
-            q.scope == "user" and link.label == q.user
-        ):
+        if q.scope == "user" and link.label == q.user:
             return link
     raise AnalyticsError("identity_unresolved")
 
