@@ -29,7 +29,12 @@ def database():
         pytest.skip('Requires disposable PostgreSQL fixture')
     params = parse_dsn(dsn)
     host = params['host']
-    assert host.startswith('/tmp/plexintel-stats-pg') and os.path.realpath(host).startswith('/tmp/')
+    # macOS resolves /tmp to /private/tmp; retain the same private-root boundary.
+    fixture_root = os.path.realpath('/tmp')
+    resolved_host = os.path.realpath(host)
+    assert host.startswith('/tmp/plexintel-stats-pg')
+    assert resolved_host != fixture_root
+    assert os.path.commonpath([resolved_host, fixture_root]) == fixture_root
     assert params['dbname'] == 'stats' and not params.get('hostaddr')
     name = 'test_viewers_' + uuid4().hex
     with closing(psycopg2.connect(dsn)) as admin:

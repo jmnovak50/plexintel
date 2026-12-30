@@ -768,6 +768,11 @@ def test_actual_importer_subprocess_history_and_dry_run(db,tmp_path):
              percent_complete double precision,watch_id integer PRIMARY KEY,media_type text,username text,title text,
              episode_title text,season_number integer,episode_number integer,friendly_name text,show_rating_key integer);''')
     db.commit()
+    # Current grouped writer also validates durable raw-session membership.
+    with db.cursor() as q:
+        q.execute('CREATE TABLE watch_embeddings(watch_id integer PRIMARY KEY, embedding vector(768))')
+        q.execute((ROOT/'api/db/migrations/004_watch_sessions.sql').read_text())
+    db.commit()
     # Real CLI/controller/history writer, only the remote source is synthetic.
     script='''import sys,json
 import fetch_tautulli_data as f
@@ -777,7 +782,7 @@ f.get_children_metadata=lambda key: []
 f.fetch_tautulli_data=lambda endpoint,params=None: source
 def users(conn,cur): cur.execute("INSERT INTO operational_probe VALUES('users')")
 f.sync_users_from_tautulli=users
-f.fetch_watch_history_pages=lambda **kwargs: {'ok':True,'rows':[{'id':900,'rating_key':1,'user':'FixtureViewer','title':'Fixture 1','media_type':'movie','date':1700000010,'play_duration':3000,'percent_complete':80,'group_ids':'900','group_count':1}]}
+f.fetch_watch_history_pages=lambda **kwargs: {'ok':True,'rows':[{'id':900,'reference_id':900,'rating_key':1,'user':'FixtureViewer','title':'Fixture 1','media_type':'movie','date':1700000010,'play_duration':3000,'percent_complete':80,'group_ids':'900','group_count':1}]}
 raise SystemExit(f.cli(['--mode','full']+(['--dry-run'] if sys.argv[2]=='preview' else [])))
 '''
     env={**os.environ,'DATABASE_URL':db.dsn}

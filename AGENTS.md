@@ -2,7 +2,8 @@
 
 ## Source workspace
 
-- Edit source files directly in `/home/jmnovak/projects/plexintel`, the user's open workspace.
+- Edit source files directly in `/Volumes/MacData/Users/jmnovak/Projects/plexintel`, the user's open workspace on Aster (logical path `~/projects/plexintel`).
+- Aster is the primary development host. Do not run resource-intensive development or builds on Birch. Local regression commands and fixture safeguards are documented in [Aster development](docs/aster-development.md).
 - Do not put the primary implementation in a separate checkout or worktree under `/tmp` unless the user explicitly requests that arrangement. Keep changes visible in the user's workspace.
 - `/tmp` is appropriate for source backups, isolated test data, and scratch execution directories.
 - Clearly distinguish uncommitted changes, local commits, pushed branches, merges, and deployments when reporting status. A local commit does not make a change available on GitHub.

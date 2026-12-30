@@ -136,3 +136,5 @@ Administrative dimension oversight is available at `/admin/dimensions`. See [Dim
 
 Use authenticated `GET /api/agent/library/stats` or MCP `get_library_stats` for exact
 SQL counts without search limits. See [contract, limitations, tests, and deployment](docs/library-statistics.md).
+
+Aster is the primary development host. See [development commands and fixture safeguards](docs/aster-development.md) and the [accepted application qualification](docs/aster-application-qualification.md).
