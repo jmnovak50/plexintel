@@ -87,6 +87,22 @@ DATABASE_URL='host=<birch-cert-name> port=5432 dbname=plexintel user=plexintel_r
 PLEXINTEL_JOBS_DATABASE_URL='host=<birch-cert-name> port=5432 dbname=plexintel user=plexintel_jobs sslmode=verify-full sslrootcert=<ca> passfile=<jobs-passfile>'
 ```
 
+For live predictive metadata reads, provision `~/.config/plexintel/predictive-plex.token`
+in the worker account's home on Acorn. Use a private directory (0700) and a
+regular file (0600 or 0400) containing only the Plex token on one line. Use
+a credential with read access to all configured movie and TV libraries on
+the Plex server returned by Tautulli. Keep the value out of Git, command
+arguments, environment variables and logs. Replace the file when rotating
+the credential. Each new worker reads it directly. Missing or invalid files
+stop live source sync. Keep `plexintel_jobs` access to `users.plex_token` and
+`users.is_admin` denied.
+
+Before the next scheduled run, use the worker environment and
+`select_jobs()` to verify `source.plex(source.settings(), private_cache)`
+and a single `metadata(known_rating_key)` read against the configured server.
+Confirm the returned rating key matches without logging metadata or headers.
+Frozen replay bypasses this credential check. No pipeline run is required.
+
 Remove old privileged connection settings and conflicting DB_*/libpq overrides
 from the service and job environment. Leave PLEXINTEL_DB_WORKLOAD unset on web.
 Confirm required job inputs are available through settings or the worker

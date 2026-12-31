@@ -1,4 +1,4 @@
-"""Read-only inventory snapshot and existing Plex/Tautulli credential discovery."""
+"""Read-only inventory snapshot and predictive Plex/Tautulli access."""
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -7,6 +7,7 @@ from psycopg2.extras import RealDictCursor
 
 from api.db.connection import connect_db
 from api.services.app_settings import resolve_settings
+from api.services.private_config import PrivateConfigError, read_private_file
 from .contracts import ContractError, fingerprint, configured_engagement_thresholds
 from .io import Plex, SourceError, call
 
@@ -57,19 +58,17 @@ def tautulli(config,command,**params):
         raise SourceError('invalid_tautulli_envelope') from None
 
 
-def plex(config,cache):
-    server=tautulli(config,'get_server_info')
-    conn=connect_db()
-    conn.set_session(readonly=True)
+def plex(config, cache):
+    # The jobs role cannot read interactive users' Plex credentials.
+    path = Path.home() / '.config/plexintel/predictive-plex.token'
     try:
-        with conn.cursor() as cur:
-            cur.execute('''SELECT plex_token FROM public.users
-                WHERE plex_token IS NOT NULL AND length(trim(plex_token))>0
-                ORDER BY COALESCE(is_admin,false) DESC,user_id LIMIT 1''')
-            row=cur.fetchone()
-    finally:conn.rollback();conn.close()
-    if not row:raise SourceError('existing_plex_credential_unavailable')
-    return Plex(server['pms_url'],row[0],cache)
+        token = read_private_file(path, max_bytes=4096).removesuffix('\n')
+    except PrivateConfigError:
+        raise ContractError('Missing or unreadable private predictive-plex.token') from None
+    if len(token) < 8 or not token.isascii() or not token.isprintable() or ' ' in token:
+        raise ContractError('Invalid private predictive-plex.token')
+    server = tautulli(config, 'get_server_info')
+    return Plex(server['pms_url'], token, cache)
 
 
 def read_media(cur, media_keys=None, *, revisions=False):
