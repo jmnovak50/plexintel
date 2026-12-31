@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import secrets
 import random
 import re
 import stat
@@ -18,6 +20,8 @@ from uuid import UUID
 
 import anyio
 import httpx
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -81,6 +85,11 @@ class Settings(BaseModel):
     key_file: Path
     identity_machine_id: str | None = Field(default=None, min_length=1, max_length=128)
     personal_enabled: StrictBool = False
+    # Independent opt-in. Reviewed administrator labels never authorize self.
+    verified_self_enabled: StrictBool = False
+    # Both the reviewed revision and a trusted deployment public key are required.
+    verified_self_tracearr_build: Literal["59f2db012c8e7b0e97b9602b8b1baaa96dbe5f46"] | None = None
+    verified_self_attestor: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     catalog_verified: StrictBool = False
     reviewed: tuple[ReviewedAccount, ...] = ()
     max_days: StrictInt = Field(default=31, ge=1, le=366)
@@ -248,6 +257,30 @@ def retry_delay(header: str | None) -> float:
         return float("inf")
 
 
+# Manifest and platform image reviewed together on Birch. Never accept an
+# image identifier supplied by the request, or trust the version label alone.
+REVIEWED_IMAGE = "sha256:b25655d78fc50cc1fe43db071e71a690ba79683c39f7fab99416742ae342bac4"
+REVIEWED_MANIFEST = "sha256:6af09827a7b955f0da1592e610f2a906a248fbec7dbef3414d3c39f8bb0e1df9"
+
+
+def verify_build_response(settings, request, response, body):
+    """Authenticate this exact response against the independently pinned deployment key."""
+    try:
+        signature = response.headers["X-PlexIntel-Attestation"]
+        if not re.fullmatch("[0-9a-f]{128}", signature):
+            raise ValueError
+        message = "\n".join((
+            "plexintel.tracearr/1", settings.verified_self_tracearr_build,
+            REVIEWED_MANIFEST, REVIEWED_IMAGE, str(settings.server_id),
+            request.headers["X-PlexIntel-Challenge"], "GET", str(request.url),
+            hashlib.sha256(body).hexdigest(),
+        )).encode()
+        public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(settings.verified_self_attestor))
+        public.verify(bytes.fromhex(signature), message)
+    except (ValueError, KeyError, InvalidSignature, TypeError):
+        raise AnalyticsError("build_unverified") from None
+
+
 class Tracearr:
     request_limit = 25
     byte_limit = 16 * 1024**2
@@ -260,6 +293,8 @@ class Tracearr:
         self.requests = 0
         self.bytes = 0
         self.records = 0
+        self._require_attestation = False
+        self._personal_version: str | None = None
 
     async def __aenter__(self):
         try:
@@ -301,6 +336,8 @@ class Tracearr:
                 },
                 extensions={"timeout": httpx.Timeout(4, connect=2, pool=2).as_dict()},
             )
+            if self._require_attestation:
+                request.headers["X-PlexIntel-Challenge"] = secrets.token_hex(32)
             delay = 0.15
             code = "source_unavailable"
             try:
@@ -319,6 +356,8 @@ class Tracearr:
                             if self.bytes > self.byte_limit or len(body) + len(chunk) > 4 * 1024**2:
                                 raise AnalyticsError("budget_exceeded")
                             body.extend(chunk)
+                        if self._require_attestation:
+                            verify_build_response(self.settings, request, response, body)
                         return TypeAdapter(dict).validate_json(body)
                     if status in (401, 403):
                         raise AnalyticsError("source_unauthorized")
@@ -336,6 +375,10 @@ class Tracearr:
             await anyio.sleep(delay + random.uniform(0, 0.05))
 
     async def verify(self):
+        await self._verify_contract()
+        await self._verify_server()
+
+    async def _verify_contract(self):
         doc = await self._get("docs")
         try:
             paths = doc["paths"]
@@ -347,6 +390,8 @@ class Tracearr:
                 raise AnalyticsError("unsupported")
         except (KeyError, TypeError):
             raise AnalyticsError("unsupported") from None
+
+    async def _verify_server(self) -> str:
         servers = Servers.model_validate(await self._get("servers"))
         bound = [s for s in servers.data if s.server_id == self.settings.server_id]
         if (
@@ -356,9 +401,40 @@ class Tracearr:
         ):
             raise AnalyticsError("binding_unavailable")
 
+        return servers.tracearr_version
+
+    async def personal_directory(self, link: ReviewedAccount) -> list[Identity]:
+        """One fresh server and full directory check on each side of history."""
+        reviewed = self.settings.verified_self_tracearr_build is not None
+        if reviewed and (not self.settings.verified_self_attestor or not self.settings.origin.startswith("https://")):
+            raise AnalyticsError("build_unverified")
+        self._require_attestation = reviewed
+        version = await self._verify_server()
+        if self._personal_version is not None and version != self._personal_version:
+            raise AnalyticsError("binding_unavailable")
+        self._personal_version = version
+        # Reviewed v3.5.0 (59f2db0): history applies both filters in SQL.
+        # /users and /users/:id use the same account query and correlationBlock.
+        # Other releases must pass the original dynamic capability and detail checks.
+        if reviewed and version != "v3.5.0":
+            raise AnalyticsError("unsupported")
+        if not reviewed:
+            await self._verify_contract()
+        people = await self.directory()
+        matches = [p for p in people if p.id == link.identity_id]
+        if len(matches) != 1:
+            raise AnalyticsError("identity_unresolved")
+        self.check_binding(matches[0], link)
+        if not reviewed:
+            detail = await self.confirm(link)
+            if detail.plex_account_id != matches[0].plex_account_id:
+                raise AnalyticsError("identity_unresolved")
+        return people
+
     async def confirm(self, link: ReviewedAccount):
         person = Identity.model_validate(await self._get(f"users/{link.identity_id}"))
         self.check_binding(person, link)
+        return person
 
     def check_binding(self, person: Identity, link: ReviewedAccount):
         matches = [a for a in person.accounts if a.server_id == self.settings.server_id]

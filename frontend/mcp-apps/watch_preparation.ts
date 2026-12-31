@@ -67,6 +67,9 @@ export function prepareView(root: HTMLElement, value: unknown, call: Parameters<
         message.textContent = 'Still preparing after ' + checks + (checks === 1 ? ' check.' : ' checks.')
         schedule()
       } else {
+        if (!fields(next) || !fields(next.report) || next.report.scope !== 'server') {
+          return finish('Invalid prepared result.')
+        }
         deliver(next)
       }
     } catch (error) {

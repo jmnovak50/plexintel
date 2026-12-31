@@ -1,0 +1,57 @@
+# Proposed replacement body for the existing dedicated plexintel.read scope mapping.
+# Requires the grant restriction and old-grant retirement described in the review.
+claims = {
+    "aud": "https://plexintel.kabolly.com/mcp",
+    "email": request.user.email,
+    "preferred_username": request.user.username,
+}
+if http_request.method != "POST" or http_request.path != "/application/o/token/":
+    return claims
+grant = http_request.POST.get("grant_type")
+if grant not in ("authorization_code", "refresh_token"):
+    return claims
+if set(provider.grant_types) != {"authorization_code", "refresh_token"}:
+    return claims
+if provider.application.slug != "plexintel-chatgpt" or token.provider_id != provider.pk:
+    return claims
+if not user.is_active or user.type not in ("internal", "external"):
+    return claims
+if token.user_id != user.pk or token.actor_id is not None or not token.session_id:
+    return claims
+if token.session.user_id != user.pk or not token.session.is_current or token.session.session.is_expired:
+    return claims
+if grant == "refresh_token" and not token.family:
+    return claims
+# Follow the same session login event as the installed IDToken.new().
+# Only the source observed on this installation is proposed for initial use.
+try:
+    from authentik.events.signals import get_login_event
+    from authentik.core.models import Source
+    login = get_login_event(token.session)
+    if not login or login.action != "login" or login.created != token.auth_time:
+        return claims
+    if (str(login.user.get("pk")) != str(user.pk) or "on_behalf_of" in login.user
+            or "authenticated_as" in login.user or login.context.get("is_user_switch")):
+        return claims
+    source = login.context.get("source", {})
+    if source.get("app") != "authentik_sources_oauth" or source.get("model_name") != "oauthsource":
+        return claims
+    if not Source.objects.filter(pk=source["pk"], enabled=True, slug="google").exists():
+        return claims
+except Exception:
+    return claims
+app = provider.application
+bindings = list(app.bindings.filter(enabled=True))
+if app.policy_engine_mode != "any" or len(bindings) != 2:
+    return claims
+entitled = False
+for binding in bindings:
+    if (not binding.group_id or binding.policy_id or binding.user_id or binding.negate
+            or binding.dry_run or binding.expiring):
+        return claims
+    if binding.group.is_member(user):
+        entitled = True
+if entitled:
+    claims["plexintel_principal_type"] = "end_user"
+    claims["grant_type"] = grant
+return claims

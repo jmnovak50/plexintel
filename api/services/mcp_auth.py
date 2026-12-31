@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -32,6 +33,26 @@ JWKS_REQUEST_HEADERS = {
 _jwks_clients: dict[str, tuple[PyJWKClient, float]] = {}
 
 
+class PrincipalKind(str, Enum):
+    UNCLASSIFIED = "unclassified"
+    END_USER = "end_user"
+    SERVICE = "service"
+    DELEGATED = "delegated"
+
+
+@dataclass(frozen=True)
+class OAuthPrincipal:
+    """Allowlisted, signed facts. No bearer, profile, or per-token identifier."""
+
+    issuer: str
+    subject: str = field(repr=False)
+    expires_at: int | float
+    scopes: frozenset[str]
+    client_id: str | None
+    kind: PrincipalKind
+    grant_type: str | None = None
+
+
 @dataclass(frozen=True)
 class MCPAuthContext:
     auth_method: str
@@ -39,6 +60,21 @@ class MCPAuthContext:
     plex_username: str | None = None
     user_id: int | None = None
     is_admin: bool = False
+    principal: OAuthPrincipal | None = field(default=None, repr=False)
+
+    # Personal reports require an unambiguous, single resource audience.
+    validated_audience: str | None = None
+
+    def end_user_key(self, *, authorized_client_id: str) -> tuple[str, str] | None:
+        """Identity only. The caller must pin the client from trusted configuration."""
+        p = self.principal
+        if (
+            self.auth_method != "jwt" or p is None or p.kind is not PrincipalKind.END_USER
+            or not authorized_client_id or p.client_id != authorized_client_id
+            or p.expires_at <= time.time()
+        ):
+            return None
+        return p.issuer, p.subject
 
 
 @dataclass(frozen=True)
@@ -66,7 +102,60 @@ class MCPTokenStatus(str, Enum):
 class MCPTokenValidation:
     status: MCPTokenStatus
     context: MCPAuthContext | None = None
-    claims: dict[str, Any] | None = None
+    claims: dict[str, Any] | None = field(default=None, repr=False)
+
+
+def _principal_kind(claims: dict[str, Any]) -> PrincipalKind:
+    # The dedicated issuer mapping emits both fields after checking the
+    # originating session and entitlement. A grant alone proves neither.
+    if "act" in claims or "may_act" in claims or "impersonator" in claims:
+        return PrincipalKind.DELEGATED
+    marker = claims.get("plexintel_principal_type")
+    grant = claims.get("grant_type")
+    grants = [claims[key] for key in ("grant_type", "gty") if key in claims]
+    if (
+        marker == "service" or claims.get("is_service_account") is True
+        or "client_credentials" in grants or "client-credentials" in grants
+    ):
+        return PrincipalKind.SERVICE
+    if (
+        marker == "end_user" and claims.get("azp")
+        and claims.get("is_service_account", False) is False
+        and grant in ("authorization_code", "refresh_token")
+        and claims.get("gty", grant) == grant
+    ):
+        return PrincipalKind.END_USER
+    return PrincipalKind.UNCLASSIFIED
+
+
+def _principal_from_claims(claims: dict[str, Any]) -> OAuthPrincipal | None:
+    subject, expiry = claims.get("sub"), claims.get("exp")
+    if not isinstance(subject, str) or not re.fullmatch(r"[!-~]{1,255}", subject):
+        return None
+    if (
+        type(expiry) not in (int, float) or not 0 < expiry < 2**63
+        or not math.isfinite(expiry) or expiry <= time.time()
+    ):
+        return None
+    clients = [claims[key] for key in ("azp", "client_id") if key in claims]
+    if any(not isinstance(c, str) or not re.fullmatch(r"[!-~]{1,255}", c) for c in clients):
+        return None
+    if len(set(clients)) > 1:
+        return None
+    for value in (claims.get("scope"), claims.get("scp")):
+        if value is None or isinstance(value, str):
+            continue
+        if not isinstance(value, list) or any(
+            not isinstance(part, str) or not part or part.split() != [part] for part in value
+        ):
+            return None
+    kind = _principal_kind(claims)
+    return OAuthPrincipal(
+        issuer=claims["iss"], subject=subject, expires_at=expiry,
+        scopes=frozenset(_extract_scopes(claims)),
+        client_id=clients[0] if clients else None, kind=kind,
+        grant_type=claims["grant_type"] if kind is PrincipalKind.END_USER else None,
+    )
 
 
 def get_mcp_oauth_settings() -> MCPOAuthSettings:
@@ -90,11 +179,32 @@ def authenticate_bearer_token(token: str, oauth_settings: MCPOAuthSettings | Non
 
 
 def validate_bearer_token(token: str, oauth_settings: MCPOAuthSettings | None = None) -> MCPTokenValidation:
+    if not (token or "").strip():
+        return MCPTokenValidation(MCPTokenStatus.INVALID)
+    result = validate_oauth_identity(token, oauth_settings or get_mcp_oauth_settings())
+    if result.status is not MCPTokenStatus.VALID:
+        return result
+    actor = result.context
+    user = get_user_by_email(actor.email)
+    if not user:
+        return MCPTokenValidation(MCPTokenStatus.UNMAPPED_EMAIL, actor)
+    return MCPTokenValidation(
+        MCPTokenStatus.VALID,
+        MCPAuthContext(
+            auth_method="jwt", email=actor.email, principal=actor.principal,
+            validated_audience=actor.validated_audience,
+            plex_username=user.get("username"), user_id=user.get("user_id"),
+            is_admin=bool(user.get("is_admin")),
+        ),
+    )
+
+
+def validate_oauth_identity(token: str, settings: MCPOAuthSettings) -> MCPTokenValidation:
+    """Validate the signed principal without querying the legacy email directory."""
     normalized = (token or "").strip()
     if not normalized:
         return MCPTokenValidation(MCPTokenStatus.INVALID)
 
-    settings = oauth_settings or get_mcp_oauth_settings()
     expected_audience = settings.audience or settings.resource_url
     if not settings.issuer_url or not expected_audience or not settings.required_scopes:
         return MCPTokenValidation(MCPTokenStatus.CONFIGURATION_ERROR)
@@ -105,7 +215,10 @@ def validate_bearer_token(token: str, oauth_settings: MCPOAuthSettings | None = 
     claims = decoded.claims
     assert claims is not None
 
-    if not set(settings.required_scopes).issubset(_extract_scopes(claims)):
+    principal = _principal_from_claims(claims)
+    if principal is None:
+        return MCPTokenValidation(MCPTokenStatus.INVALID)
+    if not set(settings.required_scopes).issubset(principal.scopes):
         _log_jwt_validation_failure(
             normalized,
             settings,
@@ -117,6 +230,10 @@ def validate_bearer_token(token: str, oauth_settings: MCPOAuthSettings | None = 
         )
         return MCPTokenValidation(MCPTokenStatus.INSUFFICIENT_SCOPE)
 
+    # Keep raw claims local to decoding. REST's legacy claims field is a
+    # separate contract and intentionally stays empty on returned results.
+    aud = claims.get("aud")
+    audience = expected_audience if aud == expected_audience or aud == [expected_audience] else None
     email = extract_email_from_claims(claims, settings.email_claim)
     if not email:
         _log_jwt_validation_failure(
@@ -128,24 +245,11 @@ def validate_bearer_token(token: str, oauth_settings: MCPOAuthSettings | None = 
             exception_message="Access token does not contain a usable identity claim",
             claims=claims,
         )
-        return MCPTokenValidation(MCPTokenStatus.UNMAPPED_EMAIL, MCPAuthContext(auth_method="jwt", email=None))
-
-    user = get_user_by_email(email)
-    if user:
-        return MCPTokenValidation(
-            MCPTokenStatus.VALID,
-            MCPAuthContext(
-                auth_method="jwt",
-                email=email,
-                plex_username=user.get("username"),
-                user_id=user.get("user_id"),
-                is_admin=bool(user.get("is_admin")),
-            ),
-        )
+        return MCPTokenValidation(MCPTokenStatus.UNMAPPED_EMAIL, MCPAuthContext("jwt", principal=principal, validated_audience=audience))
 
     return MCPTokenValidation(
-        MCPTokenStatus.UNMAPPED_EMAIL,
-        MCPAuthContext(auth_method="jwt", email=email),
+        MCPTokenStatus.VALID,
+        MCPAuthContext(auth_method="jwt", email=email, principal=principal, validated_audience=audience),
     )
 
 
@@ -201,7 +305,7 @@ def _decode_jwt_result(token: str, settings: MCPOAuthSettings, expected_audience
     except jwt.InvalidAudienceError as exc:
         _log_jwt_validation_failure(token, settings, expected_audience, stage=stage, exception=exc)
         return MCPTokenValidation(MCPTokenStatus.WRONG_AUDIENCE)
-    except jwt.PyJWTError as exc:
+    except (jwt.PyJWTError, TypeError, OverflowError) as exc:
         _log_jwt_validation_failure(token, settings, expected_audience, stage=stage, exception=exc)
         return MCPTokenValidation(MCPTokenStatus.INVALID)
     except (httpx.HTTPError, ValueError) as exc:

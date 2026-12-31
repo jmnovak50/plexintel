@@ -835,3 +835,56 @@ test('an expired report offers an explicit conversational fallback without re-pr
   assert.equal(await app.page.evaluate(() => messages.filter(m => m.method === 'tools/call').length), 1)
   assert.equal(await app.frame.locator('.total').count(), 0)
 })
+
+const personal = {
+  ...dashboard, query: { ...dashboard.query, scope: 'self', viewer: null, user: null, timezone: 'UTC' },
+  report: { ...dashboard.report, scope: 'self', subject: null, strategy: 'direct', fetched_at: period.end_exclusive },
+}
+
+test('personal dashboard is responsive, direct and cleared between private reports', async t => {
+  const app = await widget(t, { resource: 'watch_statistics', official: true, payload: personal })
+  await app.wait('Personal · Only you · 42 plays')
+  assert.deepEqual(await app.frame.locator('.total').allTextContents(), ['42', '10h 46m', '73.1%'])
+  assert.equal(await app.frame.locator('input,select,button').count(), 0)
+  for (const width of [950, 375, 320]) {
+    await resize(app, width)
+    if (width !== 320) await evidence(app, 'personal-' + width)
+  }
+  assert.deepEqual(app.requests, [])
+})
+
+test('personal dashboard rejects mixed scopes, selector injection and prepared data', async t => {
+  const app = await widget(t, { resource: 'watch_statistics' })
+  await app.ready()
+  for (const changes of [
+    { query: dashboard.query }, { report: dashboard.report },
+    { query: { ...personal.query, user: 'other' } },
+    { report: { ...personal.report, viewer: 'other' } },
+    { report: { ...personal.report, subject: 'other' } },
+    { report: { ...personal.report, strategy: 'prepared' } },
+    { report: { ...personal.report, version: 'unknown' } },
+  ]) {
+    await app.deliver(personal)
+    await app.wait('Personal')
+    await app.deliver({ ...personal, ...changes })
+    await app.wait('usable results')
+    assert.equal(await app.frame.locator('.total').count(), 0)
+  }
+  await app.deliver(personal)
+  await app.wait('Personal')
+  await app.send({ method:'ui/notifications/tool-input', params:{arguments:{}} })
+  await app.wait('Waiting')
+  assert.equal(await app.frame.locator('.total').count(), 0)
+  await app.deliver(dashboard)
+  await app.wait('Server-wide')
+  assert.doesNotMatch(await app.frame.locator('body').innerText(), /Personal/)
+  assert.deepEqual(app.requests, [])
+})
+
+test('server preparation cannot deliver a personal report', async t => {
+  const app = await pollingApp(t)
+  const first = await nextCheck(app, 0)
+  await app.send({id:first.id, result:{content:[], structuredContent:personal}})
+  await app.wait('Automatic checks stopped')
+  assert.equal(await app.frame.locator('.total').count(), 0)
+})

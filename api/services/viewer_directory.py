@@ -59,12 +59,18 @@ def _get(client, path, tag):
 
 
 def sharing(machine, owner, token):
+    return live_shares(machine, _build_plex_headers(token), owner)[1]
+
+
+def live_shares(machine, headers, expected_owner=None):
+    """Verify the exact owned machine before reading accepted server shares."""
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', machine):
         raise ValueError('Invalid Plex machine')
-    with httpx.Client(headers=_build_plex_headers(token), timeout=6, trust_env=False,
+    with httpx.Client(headers=headers, timeout=6, trust_env=False,
                       follow_redirects=False) as client:
         account = _get(client, 'users/account', 'user')
-        if account.get('id') != str(owner['user_id']) or account.get('username') != owner['username']:
+        owner = (account.get('id'), account.get('username'))
+        if expected_owner is not None and owner != (str(expected_owner['user_id']), expected_owner['username']):
             raise ValueError('Plex owner mismatch')
         resources = _get(client, 'api/resources', 'MediaContainer')
         if sum(d.get('clientIdentifier') == machine and d.get('owned') == '1'
@@ -74,8 +80,11 @@ def sharing(machine, owner, token):
         if int(directory.get('size', '-1')) != len(directory) or any(
                 d.tag != 'SharedServer' or not d.get('userID', '').isdecimal() for d in directory):
             raise ValueError('Incomplete Plex shares')
+        if expected_owner is None and any(
+                d.get('acceptedAt') and not re.fullmatch(r'[1-9][0-9]*', d.get('acceptedAt')) for d in directory):
+            raise ValueError('Unverified share acceptance')
         # Never retain share tokens, addresses, email or the raw XML.
-        return [(d.get('userID'), d.get('username')) for d in directory if d.get('acceptedAt')]
+        return owner, [(d.get('userID'), d.get('username')) for d in directory if d.get('acceptedAt')]
 
 
 def corroborate(roster, local, owner, shares):

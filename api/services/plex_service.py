@@ -1,3 +1,4 @@
+import re
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -61,29 +62,66 @@ def poll_plex_pin(pin_id: int) -> Optional[str]:
     root = ET.fromstring(response.text)
     auth_token = root.attrib.get("authToken", "")
     return auth_token if auth_token else None
-def get_plex_user_info(token: str) -> dict:
-    headers = _build_plex_headers(token=token, accept="application/xml")
-    response = httpx.get("https://plex.tv/users/account", headers=headers)
+
+
+def _plex_account_id(value: object) -> int | None:
+    """Accept only canonical, positive account IDs representable by PostgreSQL bigint."""
+    if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**63 else None
+
+
+def get_plex_user_info(token: str, *, enrollment_client: str | None = None) -> dict | None:
+    if enrollment_client:
+        headers = enrollment_headers(enrollment_client, token)
+        with httpx.Client(timeout=6, follow_redirects=False, trust_env=False) as client:
+            response = client.get("https://plex.tv/users/account", headers=headers)
+    else:
+        headers = _build_plex_headers(token=token, accept="application/xml")
+        response = httpx.get("https://plex.tv/users/account", headers=headers)
 
     if response.status_code != 200:
         return None
 
     if "application/xml" in response.headers.get("Content-Type", ""):
         root = ET.fromstring(response.text)
-        return {
-            "username": root.attrib.get("username"),
-            "email": root.attrib.get("email"),
-        }
+        profile = {"username": root.get("username"), "email": root.get("email")}
+        account_id = _plex_account_id(root.get("id")) if root.tag == "user" else None
+    else:
+        try:
+            user = response.json()["user"]
+            profile = {"username": user["username"], "email": user.get("email")}
+            account_id = _plex_account_id(user.get("id"))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return None
 
-    # fallback if it's unexpectedly JSON
-    try:
-        data = response.json()
-        return {
-            "username": data["user"]["username"],
-            "email": data["user"].get("email"),
-        }
-    except Exception:
-        return None
+    # Preserve the legacy login shape when Plex omits a usable account ID.
+    if account_id is not None:
+        profile["plex_account_id"] = account_id
+    return profile
+
+
+def enrollment_headers(client_id: str, token: str | None = None) -> dict:
+    headers = {
+        "X-Plex-Client-Identifier": client_id, "X-Plex-Product": "PlexIntel",
+        "X-Plex-Version": "1.0", "X-Plex-Device": "Web", "Accept": "application/xml",
+    }
+    if token:
+        headers["X-Plex-Token"] = token
+    return headers
+
+
+def enrollment_pin(client_id: str, pin_id: int | None = None) -> dict:
+    """Separate client per browser transaction. No legacy PIN logging or login side effects."""
+    with httpx.Client(headers=enrollment_headers(client_id), timeout=6,
+                      trust_env=False, follow_redirects=False) as client:
+        response = (client.post(f"{PLEX_API}/pins") if pin_id is None
+                    else client.get(f"{PLEX_API}/pins/{pin_id}"))
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    if root.tag != "pin" or root.get("clientIdentifier") != client_id:
+        raise ValueError("Unexpected Plex PIN response")
+    return dict(id=_plex_account_id(root.get("id")), code=root.get("code"), token=root.get("authToken"))
 
 
 def get_existing_pin(pin_id):

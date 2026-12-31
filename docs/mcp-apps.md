@@ -20,8 +20,10 @@ again, call a separate poster tool or repeat a rendered report in the assistant 
 ### Analytics
 
 Pass an existing `get_watch_statistics` input object under `query`. Only explicit server
-requests use server scope. Authorization checks the mapped JWT user and current administrator
-status before contacting Tracearr. Self and legacy named scopes stay disabled. Only a server administrator can use a verified `viewer` filter. Never retry a
+requests use server scope. Server authorization checks the mapped JWT user and current
+administrator status before contacting Tracearr. Only an administrator can use a verified
+`viewer` filter. [Verified self reports](verified-personal-reports.md) require individual OAuth,
+one-time linking and the separate enablement gate. They remain off in production. Never retry a
 denial as a server request or rebuild totals from legacy history.
 
 ```json

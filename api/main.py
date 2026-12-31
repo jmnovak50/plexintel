@@ -17,6 +17,7 @@ from api.db.connection import connect_db
 from api.db.schema import ensure_app_schema
 from api.db.users import get_or_create_user
 from api.routes import auth_routes
+from api.routes import enrollment
 from api.routes import admin_routes
 from api.routes import discovery_admin_routes
 from api.routes import eligibility_admin_routes
@@ -145,6 +146,7 @@ app.add_middleware(
 app.add_middleware(MCPPathCompatibilityMiddleware)
 
 # 👇 ADD THIS TO WIRE UP THE ROUTES
+app.include_router(enrollment.router)
 app.include_router(auth_routes.router, prefix="/api/auth", tags=["auth"])
 app.include_router(plex_oauth_routes.router, prefix="/api/auth", tags=["auth"])
 app.include_router(rec_router, prefix="/api")               # ✅ only once

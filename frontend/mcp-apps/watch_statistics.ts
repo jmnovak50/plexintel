@@ -49,11 +49,12 @@ const schema = object({
     source_position: choices(['header','footer']).default('header'),
     expand_definitions: boolean().default(false), expand_coverage: boolean().default(false),
   }),
-  query: object({ metrics, breakdowns: array(object({ id, dimensions: array(dimension).min(1).max(2),
+  query: object({ scope: choices(['server','self']).optional(), user: literal(null).optional(),
+    viewer: string().nullish(), timezone: string().optional(), metrics, breakdowns: array(object({ id, dimensions: array(dimension).min(1).max(2),
     sort: object({ metric, direction: choices(['desc','asc']) }).nullish() })).max(5) }),
   report: object({
     version: literal('watch-statistics/1'), source: literal('Tracearr public v2 history'),
-    scope: literal('server'), timezone: string(), observed_at: string(), viewer: string().nullish(),
+    scope: choices(['server','self']), subject: literal(null).optional(), timezone: string(), observed_at: string(), viewer: string().nullish(),
     fetched_at: string().nullish(), strategy: choices(['direct','prepared']).optional(),
     filters: object({ media_types: array(choices(['movie','episode'])), platform: string().nullish(),
       rating_key: count.nullish(), show_rating_key: count.nullish(), source_watched: boolean().nullish() }),
@@ -69,6 +70,20 @@ function normalize(input: unknown) {
   const parsed = schema.safeParse(input)
   if (!parsed.success) return null
   const { presentation, query, report } = parsed.data
+  // Older server payloads omitted query.scope. Personal reports always require
+  // an explicit self query, no selector and a fresh direct result.
+  if ((query.scope ?? 'server') !== report.scope || (query.viewer ?? null) !== (report.viewer ?? null)
+    || (query.timezone && query.timezone !== report.timezone)) return null
+  if (report.scope === 'self') {
+    if (report.viewer != null || report.strategy !== 'direct' || !report.fetched_at) return null
+    for (const period of [report.current, report.previous]) {
+      if (!period) continue
+      if ((period.totals.values.active_users ?? 0) > 1) return null
+      for (const group of Object.values(period.breakdowns)) {
+        if (group.rows.some(row => row.dimensions.user != null && row.dimensions.user !== 'Self')) return null
+      }
+    }
+  }
   if (presentation.timezone && presentation.timezone !== report.timezone) return null
   for (const s of presentation.sections) {
     const keys = 'metric' in s ? [s.metric] : s.metrics
@@ -149,7 +164,8 @@ mount('PlexIntel watch statistics', normalize, (root, data) => {
   const { current, previous, filters } = report
   const stamp = (iso: string) => iso.replace('T', ' ').replace('.000Z', 'Z')
   const intervalText = (p: Period) => (p.start ? stamp(p.start) : 'Lifetime · available history') + ' → ' + stamp(p.end_exclusive) + ' (exclusive)'
-  const source = textNode('source', [report.source, 'Server', report.viewer, report.timezone].filter(Boolean).join(' · '))
+  const scope = report.scope === 'self' ? 'Personal · Only you' : report.viewer ? 'Server · Selected viewer' : 'Server-wide'
+  const source = textNode('source', [report.source, report.timezone].filter(Boolean).join(' · '))
   if (presentation.source_position === 'header') root.append(source)
   const observed = (p: Period) => p.first_record && p.last_record
     ? 'Matching starts ' + stamp(p.first_record) + ' → ' + stamp(p.last_record)
@@ -209,5 +225,5 @@ mount('PlexIntel watch statistics', normalize, (root, data) => {
   notes.open = presentation.expand_coverage
   root.append(definitions, notes)
   if (presentation.source_position === 'footer') root.append(source)
-  return current.totals.plays + (current.totals.plays === 1 ? ' play' : ' plays')
+  return [scope, report.viewer, current.totals.plays + (current.totals.plays === 1 ? ' play' : ' plays')].filter(Boolean).join(' · ')
 }, prepareView)

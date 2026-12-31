@@ -137,10 +137,19 @@ widget is supported, use the returned structured data including source, interval
 def _watch_error(exc: analytics.AnalyticsError) -> ToolError:
     logger.warning("Watch statistics failed code=%s", exc.args[0])
     hint = {
+        "personal_disabled": "Personal watch reporting is disabled.",
+        "oauth_required": "Reconnect PlexIntel with your individual OAuth account and retry.",
+        "enrollment_required": "Verify your own Plex account once, then retry. "
+                               + analytics.verified_self.ENROLL_URL,
+        "ownership_inactive": "Your link is suspended or revoked. Contact the administrator for review.",
+        "source_unavailable": "A required service is temporarily unavailable. Retry later.",
+        "binding_unavailable": "The reporting server is temporarily unavailable. Retry later.",
+        "forbidden": "This request is not authorized.",
         "preparing": "Preparing history. Retry the same request in a few minutes.",
         "expired": "Preparation unavailable. Request the original report again.",
         "busy": "A report is running. Retry later.",
         "rate_limited": "Wait at least one minute before retrying.",
+        "build_unverified": "The reporting source could not be verified. Contact the administrator.",
         "budget_exceeded": "Try fewer breakdowns, one period or a narrower interval. Never add separate reports.",
         "choose_explicit_comparison": "Choose an explicit comparison for lifetime.",
         "nonexistent_local_boundary": "Use explicit timestamps with offsets.",
@@ -189,7 +198,9 @@ Use get_watch_statistics once for data or show_watch_statistics once for visual 
 These cover totals, trends, popular titles, viewer breakdowns, engagement and comparisons. Never enumerate users or combine
 get_watch_history pages for analytics. Default to self. For an explicitly server-wide
 question including top users or who watched most movies, use scope=server (admin only).
-Personal statistics are disabled. For explicit admin reports on a specific viewer, set
+Personal reports require enabled verified self access and individual OAuth. Omit user and viewer.
+If enrollment is required, share only the supplied link. Never request credentials or use a broader scope.
+For explicit admin reports on a specific viewer, set
 scope=server and viewer to a verified friendly label. Never guess a link from a username.
 For a leaderboard sort user by watch_time_ms or the requested metric (e.g. movie_plays).
 Use named lifetime for available records, unsorted month for trends, product for Apple TV
@@ -362,7 +373,7 @@ def get_current_mcp_auth_context() -> MCPAuthContext | None:
     return mcp_auth_context.get()
 
 
-def _mcp_auth_required_result() -> CallToolResult:
+def _mcp_auth_required_result(message: str = "Authentication required.") -> CallToolResult:
     runtime_settings = mcp_runtime_settings_context.get()
     oauth_settings = (
         MCPOAuthSettings(
@@ -381,7 +392,7 @@ def _mcp_auth_required_result() -> CallToolResult:
         description="Sign in to PlexIntel to continue",
     )
     return CallToolResult(
-        content=[TextContent(type="text", text="Authentication required.")],
+        content=[TextContent(type="text", text=message)],
         meta={"mcp/www_authenticate": [challenge]},
         is_error=True,
     )
@@ -446,10 +457,16 @@ class PlexIntelMCPServer(MCPServer):
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None):
         auth = get_current_mcp_auth_context()
-        if auth is None or (auth.auth_method == "jwt" and not auth.plex_username):
+        watch = name in ("get_watch_statistics", "show_watch_statistics")
+        if auth is None or (watch and auth.auth_method != "jwt"):
+            return _mcp_auth_required_result()
+        signed_watch = watch and auth.principal is not None
+        if auth.auth_method == "jwt" and not auth.plex_username and not signed_watch:
             return _mcp_auth_required_result()
         if name in PRIVATE_TOOLS:
-            if auth.auth_method != "jwt" or not (auth.user_id and auth.email and auth.plex_username):
+            if not signed_watch and (
+                auth.auth_method != "jwt" or not (auth.user_id and auth.email and auth.plex_username)
+            ):
                 return _mcp_auth_required_result()
             if set(arguments or {}) - PRIVATE_TOOLS[name]:
                 raise ToolError("Unsupported visual query parameter.")
@@ -1228,7 +1245,9 @@ class MCPAccessControlApp:
         if validation.status is MCPTokenStatus.CONFIGURATION_ERROR:
             logger.warning("MCP OAuth token could not be validated because OAuth is unavailable")
             return self._AuthResult(response=None, context=None)
-        if validation.status is not MCPTokenStatus.VALID:
+        # Signed principals without a legacy email mapping can only reach the
+        # watch tools. Non-self scopes still require a mapped administrator.
+        if validation.status not in (MCPTokenStatus.VALID, MCPTokenStatus.UNMAPPED_EMAIL):
             return self._AuthResult(response=None, context=None)
         return self._AuthResult(response=None, context=validation.context)
 
@@ -1689,6 +1708,7 @@ def _build_mcp_server() -> MCPServer:
         name="get_watch_statistics",
         description=(
             "Retrieve watch statistics data. Use show_watch_statistics for visual reports. Default self. "
+            "Verified personal access requires individual OAuth and one-time Plex linking when enabled. "
             "Server and verified viewer reports require an OAuth administrator. Use rolling hours "
             "to years, exact start/end (exclusive) with offsets, calendar periods or named today, yesterday, mtd, qtd, ytd, lifetime. "
             "Use breakdowns for users, time, clients or popular items. Sort rankings by a selected "
@@ -1716,6 +1736,8 @@ def _build_mcp_server() -> MCPServer:
             )
             return await analytics.statistics(get_current_mcp_auth_context(), query)
         except analytics.AnalyticsError as exc:
+            if str(exc) == "oauth_required":
+                return _mcp_auth_required_result(str(_watch_error(exc)))
             raise _watch_error(exc) from None
         except ValueError:
             raise ToolError("Invalid watch statistics request. Check scope, metrics and period.") from None
@@ -1725,7 +1747,8 @@ def _build_mcp_server() -> MCPServer:
         description=(
             "Show authorized watch statistics as an interactive dashboard. Use once for visual requests. "
             "Supply query with period, metrics, scope (server only when explicit, admin only), filters, "
-            "breakdowns and optional compare (previous_period, year_over_year or a period). Personal analytics are disabled. "
+            "breakdowns and optional compare (previous_period, year_over_year or a period). "
+            "Self requires enabled verified access, individual OAuth and one-time Plex linking. Omit identity selectors for self. "
             "Use named lifetime, ytd, mtd, qtd, today, yesterday, rolling or calendar periods, or offset ranges. "
             "For top users sort user by watch_time_ms or movie_plays. Use product for Apple TV vs Roku, month for trends. "
             "Use viewer only for verified admin filters. Durations default to human. "
@@ -1747,6 +1770,8 @@ def _build_mcp_server() -> MCPServer:
             report = await analytics.statistics(get_current_mcp_auth_context(), query, prepared_only=prepared_only)
             payload = dashboard.DashboardResult(query=query, report=report, presentation=layout)
         except analytics.AnalyticsError as exc:
+            if str(exc) == "oauth_required":
+                return _mcp_auth_required_result(str(_watch_error(exc)))
             if str(exc) != "preparing":
                 raise _watch_error(exc) from None
             return _visual_result(

@@ -32,7 +32,7 @@ from pydantic import (
 
 from api.db.connection import connect_db
 from api.services import historical_windows as history
-from api.services import viewer_directory
+from api.services import verified_self, viewer_directory
 from api.services.viewer_identity import load_labels
 from api.services.mcp_auth import MCPAuthContext
 from api.services.tracearr_client import (
@@ -336,7 +336,7 @@ def authorize(actor, q, settings):
     raise AnalyticsError("identity_unresolved")
 
 
-def runtime_map(plays: list[Play]):
+def runtime_map(plays: list[Play], reader=None):
     keys = {
         int(p.rating_key)
         for p in plays
@@ -344,7 +344,7 @@ def runtime_map(plays: list[Play]):
     }
     if not keys:
         return {}
-    rows = read_local(
+    rows = (reader or read_local)(
         """
         SELECT rating_key, media_type, title, year, show_title, season_number, episode_number, duration
         FROM public.library WHERE rating_key = ANY(%s) AND duration > 0
@@ -633,14 +633,22 @@ def changes(current, previous):
 
 
 async def build_report(actor, query, now, settings, *, prepared_only=False):
-    subject = authorize(actor, query, settings)
-    zone, bounds = windows(query, now)
     started = time.monotonic()
+    access = None
+    if query.scope == "self":
+        if prepared_only:
+            raise AnalyticsError("expired")
+        access = await verified_self.Authorization.start(actor, settings)
+        subject = access.binding.viewer()
+    else:
+        subject = authorize(actor, query, settings)
+    zone, bounds = windows(query, now)
 
     async def recheck():
         await anyio.to_thread.run_sync(verify_actor, actor, abandon_on_cancel=True)
 
-    await recheck()
+    if not access:
+        await recheck()
     prepared = query.scope == "server" and history.prepare_needed(bounds, settings)
     if prepared_only and not prepared:
         raise AnalyticsError("expired")
@@ -658,9 +666,12 @@ async def build_report(actor, query, now, settings, *, prepared_only=False):
     need_labels = bool(query.viewer) or any("user" in b.dimensions for b in query.breakdowns)
     resolved = {}
     async with Tracearr(settings) as provider:
-        await provider.verify()
-        if subject:
-            await provider.confirm(subject)
+        if access:
+            await access.verify(provider)
+        else:
+            await provider.verify()
+            if subject:
+                await provider.confirm(subject)
         if need_labels and query.scope == "server" and settings.identity_machine_id:
             directory = await provider.directory()
             resolved = await anyio.to_thread.run_sync(
@@ -710,6 +721,23 @@ async def build_report(actor, query, now, settings, *, prepared_only=False):
                         raise AnalyticsError("identity_unresolved")
                     provider.check_binding(person, link)
                     labels[link.identity_id] = link.label
+        result = await summarize(query, now, settings, zone, bounds, samples, plays, labels,
+                                 fetched, prepared, access)
+        if access:
+            await access.verify(provider)
+    if access:
+        await access.finish(settings)
+    else:
+        await recheck()
+    log.info(
+        "Watch statistics complete requests=%d duration_ms=%d",
+        provider.requests,
+        int((time.monotonic() - started) * 1000),
+    )
+    return result
+
+
+async def summarize(query, now, settings, zone, bounds, samples, plays, labels, fetched, prepared, access):
     notes = [
         (
             "One bound Plex server. Exact [start,end) segment starts. At least one matching segment "
@@ -731,7 +759,7 @@ async def build_report(actor, query, now, settings, *, prepared_only=False):
         notes.append(
             "Previous calendar period. Partial periods compare equal elapsed time capped at its end."
         )
-    if any("user" in b.dimensions for b in query.breakdowns):
+    if not access and any("user" in b.dimensions for b in query.breakdowns):
         notes.append("Only verified viewer labels are named. Unmapped numbers apply to this report only.")
     runtimes = None
     if {"average_engagement", "engaged_count"}.intersection(query.metrics) or any(
@@ -739,14 +767,14 @@ async def build_report(actor, query, now, settings, *, prepared_only=False):
     ):
         runtimes = {}
         if settings.catalog_verified:
-            runtimes = await anyio.to_thread.run_sync(runtime_map, plays, abandon_on_cancel=True)
+            lookup = partial(runtime_map, reader=partial(verified_self.read, access.cfg)) if access else runtime_map
+            runtimes = await anyio.to_thread.run_sync(lookup, plays, abandon_on_cancel=True)
         else:
             notes.append("Catalog binding unverified. Engagement unavailable.")
         notes.append("Engagement excludes plays without validated catalog runtime. See eligible_runtimes.")
     reports = []
     for pair, sample in zip(bounds, samples):
         reports.append(await anyio.to_thread.run_sync(aggregate, query, pair, sample, zone, labels, runtimes))
-    await recheck()
     current = reports[0]
     previous = reports[1] if query.compare else None
     result = WatchStatistics(
@@ -768,11 +796,6 @@ async def build_report(actor, query, now, settings, *, prepared_only=False):
     )
     if len(result.model_dump_json().encode()) > 128 * 1024:
         raise AnalyticsError("budget_exceeded")
-    log.info(
-        "Watch statistics complete requests=%d duration_ms=%d",
-        provider.requests,
-        int((time.monotonic() - started) * 1000),
-    )
     return result
 
 
@@ -780,10 +803,9 @@ async def statistics(actor: MCPAuthContext | None, query: Query, *, prepared_onl
     if (
         not actor
         or actor.auth_method != "jwt"
-        or not actor.plex_username
-        or not actor.user_id
-        or not actor.email
-        or (query.scope != "self" and not actor.is_admin)
+        or (query.scope != "self" and not (
+            actor.is_admin and actor.plex_username and actor.user_id and actor.email
+        ))
     ):
         raise AnalyticsError("forbidden")
     if not _slots.acquire(blocking=False):

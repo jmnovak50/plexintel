@@ -120,6 +120,8 @@ class DashboardResult(BaseModel):
             return self
         if r is None:
             raise ValueError("Missing report")
+        if q.scope == "self" and r.strategy != "direct":
+            raise ValueError("Personal reports must be direct")
         expected = set(q.metrics)
         if (r.scope, r.subject, r.timezone, r.filters, r.viewer) != (q.scope, q.user, q.timezone, q.filters, q.viewer):
             raise ValueError("Incorrect report scope")
