@@ -7,6 +7,42 @@ credentials, the existing schedule and Acorn as sole scheduler. The shared OS
 account can use multiple restricted credentials. This is an accepted risk.
 Keep operator credentials on Birch. HBA administration is separate.
 
+## Existing revision 1 installations
+
+For the [user lookup correction](../api/db/migrations/optional/security/002_user_lookup.sql),
+check the effective permissions below first. If revision 1 already has the
+exact grant, the database is current. No marker change, service restart,
+credential rotation or pipeline run is needed.
+
+If the grant is missing, use the published checkout and the private operator
+DSN described in step 1. During a quiet window with a verified backup, run
+the ordinary operator command on Birch. Skip initial role creation and
+ownership transfer. This command reapplies the additive migrations as well
+as the grant manifest in one transaction, so allow for DDL locks.
+
+```bash
+plexenv/bin/python -B scripts/migrate_database.py --dsn-file "$OP" --apply
+```
+
+Check the result in `psql -X -v ON_ERROR_STOP=1 -d plexintel` as the operator.
+
+```sql
+SELECT revision FROM public.plexintel_schema_version WHERE singleton;
+SELECT attname,
+       has_column_privilege('plexintel_runtime',attrelid,attnum,'SELECT') AS web,
+       has_column_privilege('plexintel_jobs',attrelid,attnum,'SELECT') AS jobs
+FROM pg_attribute
+WHERE attrelid = 'public.users_full_v'::regclass AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum;
+```
+
+Expect revision 1 and web access only to `user_id`, `username`, `friendly_name`,
+`created_at`, `last_login` and `modified_at`. Jobs must have no access to this
+view. Existing definitions remain intact, including any `plex_token` and
+`plex_email` columns, which must both be denied on the view. A fresh schema
+without the view receives only the six lookup columns. Stop on any mismatch.
+Verify the signed-in browser checks in step 4.
+
 ## 1. Stage before the outage
 
 * After publication approval, publish the reviewed patch alone. After separate
@@ -101,8 +137,8 @@ cut -d '|' -f2 "$B/owners.pairs" > "$B/owners.reverse"
 After review, preserve any additional required grants, then apply the local
 ACLs and reviewed transfer together. Run the operator migration separately.
 It sets the NOLOGIN owner, applies additive upgrades and commits the three
-lock functions, [runtime grants](../api/db/migrations/optional/security/001_runtime.sql)
-and revision 1 in one transaction. Do not run create.sql on production.
+lock functions, [runtime grants](../api/db/migrations/optional/security/001_runtime.sql),
+user lookup grant and revision 1 in one transaction. Do not run create.sql on production.
 
 ```bash
 PGOPTIONS='-c lock_timeout=8s' psql -X -1 -v ON_ERROR_STOP=1 -d plexintel \
@@ -115,6 +151,7 @@ plexenv/bin/python -B scripts/migrate_database.py --dsn-file "$OP" --apply
 Confirm the recorded revision, ownership and effective grants. Neither workload
 may create persistent objects, write administrator flags or read raw session IPs.
 Only jobs among the two may use TEMP and the three owner-defined lock functions.
+Run the user lookup permission check above on initial installation too.
 
 ## 4. Start and verify on Acorn
 
@@ -140,7 +177,11 @@ systemctl is-active plexintel-backend.service
 ```
 
 Check `/api/library/health`, a known catalog lookup and authorized administrator
-reporting. Confirm self access stays denied, enrollment is absent, the scheduler
+reporting. Open `/recs` signed in. Confirm recommendations and successful responses
+from `/api/admin/me`, `/api/me/display-preferences` and `/api/me/email-preferences`.
+An administrator must see the navigation and Persona View user list. An ordinary
+user must have no admin navigation and receive 403 from `/api/admin/users`.
+Confirm self access stays denied, enrollment is absent, the scheduler
 is unique and unchanged, and no privileged application sessions returned.
 Reopen traffic. Observe the next normal run without triggering an extra cycle.
 

@@ -59,10 +59,12 @@ def migrate(path, *, rollback=False, dimensions=False, only=None):
         if dimensions:
             apply_dimension_schema(conn, only=only)
             return
-        if not rollback:
-            apply_schema_updates(conn, commit=False)
-            cur.execute((SECURITY / "locks.sql").read_text())
-        cur.execute((SECURITY / ("rollback.sql" if rollback else "001_runtime.sql")).read_text())
+        if rollback:
+            cur.execute((SECURITY / "rollback.sql").read_text())
+            return
+        apply_schema_updates(conn, commit=False)
+        for filename in ("locks.sql", "001_runtime.sql", "002_user_lookup.sql"):
+            cur.execute((SECURITY / filename).read_text())
 
 
 def main(dimensions=False):

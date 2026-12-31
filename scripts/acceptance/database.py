@@ -81,6 +81,48 @@ def deny(role, statement):
         raise AssertionError((role, statement))
 
 
+migration = [sys.executable, '-B', 'scripts/migrate_database.py', '--dsn-file', str(root/'operator')]
+
+
+def check_identity_grants():
+    exercise("runtime", [
+        "SELECT user_id, username, friendly_name, created_at, last_login, modified_at "
+        "FROM public.users_full_v LIMIT 0"
+    ])
+    c.execute("""
+        SELECT attname,
+               has_column_privilege('plexintel_runtime', attrelid, attnum, 'SELECT'),
+               has_column_privilege('plexintel_jobs', attrelid, attnum, 'SELECT')
+          FROM pg_attribute
+         WHERE attrelid = 'public.users_full_v'::regclass AND attnum > 0 AND NOT attisdropped
+    """)
+    columns = c.fetchall()
+    assert {name for name, web, _ in columns if web} == {
+        "user_id", "username", "friendly_name", "created_at", "last_login", "modified_at",
+    }
+    assert not any(jobs for _, _, jobs in columns)
+    for column in ("plex_token", "plex_email"):
+        if any(name == column for name, _, _ in columns):
+            deny("runtime", f"SELECT {column} FROM public.users_full_v LIMIT 0")
+
+
+# Exercise initial install and repair an already-recorded revision 1
+# with the original missing grant.
+check_identity_grants()
+c.execute("REVOKE ALL ON public.users_full_v FROM plexintel_runtime")
+deny("runtime", "SELECT username FROM public.users_full_v LIMIT 0")
+c.execute("SELECT revision, pg_get_viewdef('public.users_full_v'::regclass) "
+          "FROM public.plexintel_schema_version WHERE singleton")
+before = c.fetchone()
+assert before[0] == 1
+subprocess.run(migration + ["--apply"], check=True)
+c.execute("SELECT revision, pg_get_viewdef('public.users_full_v'::regclass) "
+          "FROM public.plexintel_schema_version WHERE singleton")
+assert c.fetchone() == before
+check_identity_grants()
+print("PASS initial and existing revision 1 identity grants, preserved view and restricted columns")
+
+
 for role in roles:
     try:
         psycopg2.connect(dsn(role), password=secrets.token_hex(12)).close()
@@ -304,6 +346,32 @@ dispatch_review()
 with TestClient(main.app) as client:
     assert client.get("/api/library/health").status_code == 200
     assert client.get("/api/library/by_id/5").json()["title"] == "Fixture"
+    assert client.get("/api/admin/me").status_code == 401
+    # Only the Plex login is synthetic. Sessions, user lookups, preference
+    # reads and the admin checks use the deployed routes and runtime login.
+    for name, is_admin in (("fixture", True), ("ordinary", False)):
+        profile = {"username": name, "email": name + "@example.invalid"}
+        with patch("api.services.plex_service.poll_plex_pin", return_value="fixture"), \
+             patch("api.routes.auth_routes.get_plex_user_info", return_value=profile):
+            assert client.get("/api/auth/status/123").json()["authenticated"]
+        me = client.get("/api/admin/me")
+        assert me.status_code == 200 and me.json()["is_admin"] is is_admin
+        assert me.json()["username"] == name
+        display = client.get("/api/me/display-preferences")
+        email = client.get("/api/me/email-preferences")
+        assert display.status_code == 200 and "timezones" in display.json()
+        assert email.status_code == 200 and email.json()["username"] == name
+        users = client.get("/api/admin/users")
+        assert users.status_code == (200 if is_admin else 403)
+        if is_admin:
+            assert any(row["username"] == name for row in users.json()["users"])
+        # No frontend build is needed to test the server-side navigation gate.
+        with patch.object(main, "FileResponse", return_value=main.ORJSONResponse({"page": "admin"})):
+            page = client.get("/admin", follow_redirects=False)
+        assert page.status_code == (200 if is_admin else 307)
+        if not is_admin:
+            assert page.headers["location"] == "/"
+print("PASS restricted identity, preferences, Persona View and admin navigation allow/deny")
 print("PASS restricted FastAPI startup, worker lifecycle, settings, admin actor and catalog")
 slot = pipeline_service.get_pipeline_schedule_slot()["schedule_key"]
 c.execute("INSERT INTO pipeline_runs(delivery_type,status,schedule_key,completed_at) VALUES('scheduled','success',%s,now())", (slot,))
@@ -494,7 +562,6 @@ with closing(psycopg2.connect(dsn("jobs"))) as job, closing(psycopg2.connect(dsn
             assert contender.fetchone() == (1,)
 print("PASS NOWAIT, blocked writer cancellation, commit, rollback, terminated session and advisory lock recovery")
 
-migration = [sys.executable, '-B', 'scripts/migrate_database.py', '--dsn-file', str(root/'operator')]
 subprocess.run(migration+['--rollback'], check=True)
 try:
     ensure_app_schema()
@@ -504,6 +571,7 @@ else:
     raise AssertionError("Retired schema accepted")
 deny("jobs", "SELECT user_id FROM public.users")
 deny("runtime", "SELECT * FROM public.library")
+deny("runtime", "SELECT username FROM public.users_full_v")
 assert verified_self.resolve(cfg, subject.key).local == local_id
 c.execute("SELECT count(*) FROM plexintel_ownership.ownership_change")
 assert c.fetchone() == (1,)
@@ -516,6 +584,7 @@ assert c.fetchone() == (None, 0)
 c.execute("ALTER TABLE public.missing_fixture_table RENAME TO metadata_ingestion_events")
 subprocess.run(migration+['--apply'], check=True)
 ensure_app_schema()
+check_identity_grants()
 c.execute("UPDATE public.plexintel_schema_version SET revision=2")
 assert subprocess.run(migration+['--apply'], capture_output=True).returncode != 0
 try:

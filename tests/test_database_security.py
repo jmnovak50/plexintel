@@ -1,9 +1,29 @@
 """Credential routing and schema compatibility without operator configuration."""
+from contextlib import closing
+import os
 from unittest.mock import Mock
 
 import pytest
 
 from api.db import connection as db, schema
+
+
+@pytest.mark.skipif(os.getenv("LOCAL_REGRESSION_GUARDS_READY") != "1",
+                    reason="requires the guarded create.sql installation")
+def test_fresh_runtime_user_lookup():
+    with closing(db.connect_db()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT session_user, current_user, revision FROM public.plexintel_schema_version")
+        assert cur.fetchone() == ("plexintel_runtime", "plexintel_runtime", 1)
+        cur.execute("""
+            SELECT attname FROM pg_attribute
+            WHERE attrelid = 'public.users_full_v'::regclass AND attnum > 0 AND NOT attisdropped
+              AND has_column_privilege(current_user, attrelid, attnum, 'SELECT')
+        """)
+        assert {name for name, in cur.fetchall()} == {
+            "user_id", "username", "friendly_name", "created_at", "last_login", "modified_at",
+        }
+    from api.routes.admin_routes import _load_user_record
+    assert _load_user_record("absent-runtime-probe") is None
 
 
 @pytest.mark.parametrize("dsn", [
